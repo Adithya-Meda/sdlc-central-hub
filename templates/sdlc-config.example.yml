@@ -75,7 +75,10 @@ guardrails:
     - "deploy/helm/templates/rbac*"
 
 deployment:
-  runtime: kubernetes_helm       # kubernetes_helm | kubernetes_argocd | ecs_fargate | app_runner | aws_sam | none
+  runtime: kubernetes_helm       # kubernetes_helm | kubernetes_argocd | ecs_fargate | aws_sam | none
+  provider: aws_eks              # aws_eks | generic_k8s | azure_aks | gcp_gke
+  aws_region: us-east-1
+  eks_cluster_name: ""           # Set your target EKS cluster name (or per-environment cluster_name)
   chart_path: deploy/helm/app
   environments:
     - name: staging

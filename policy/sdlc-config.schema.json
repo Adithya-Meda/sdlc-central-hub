@@ -87,6 +87,7 @@
             "required": ["name", "path"],
             "properties": {
               "name": { "type": "string" },
+              "image_name": { "type": "string" },
               "path": { "type": "string" },
               "dockerfile": { "type": "string" },
               "test_cmd": { "type": "string" },
@@ -157,8 +158,15 @@
       "properties": {
         "runtime": {
           "type": "string",
-          "enum": ["kubernetes_helm", "kubernetes_argocd", "ecs_fargate", "app_runner", "aws_sam", "none"]
+          "enum": ["kubernetes_helm", "kubernetes_argocd", "ecs_fargate", "aws_sam", "none"]
         },
+        "provider": {
+          "type": "string",
+          "enum": ["aws_eks", "generic_k8s", "azure_aks", "gcp_gke"]
+        },
+        "aws_region": { "type": "string", "default": "us-east-1" },
+        "eks_cluster_name": { "type": "string" },
+        "ecr_prefix": { "type": "string", "default": "" },
         "chart_path": { "type": "string" },
         "registry": { "type": "string" },
         "environments": {
@@ -168,6 +176,8 @@
             "required": ["name"],
             "properties": {
               "name": { "type": "string" },
+              "namespace": { "type": "string" },
+              "cluster_name": { "type": "string" },
               "auto_deploy": { "type": "boolean", "default": false },
               "manual_approval": { "type": "boolean", "default": true },
               "health_url": { "type": "string" },

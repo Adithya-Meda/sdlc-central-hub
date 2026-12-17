@@ -40,23 +40,83 @@ jobs:
   package-and-validate:
     if: fromJSON(inputs.config_json).deployment.runtime != 'none'
     runs-on: ubuntu-latest
+    outputs:
+      ecr_registry: ${{ steps.login-ecr.outputs.registry || '' }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate Dockerfiles and build images
+      - name: Check AWS OIDC configuration
+        id: aws-check
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          PROVIDER: ${{ fromJSON(inputs.config_json).deployment.provider || '' }}
+        run: |
+          if [ -n "$AWS_ROLE_ARN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure AWS credentials via OIDC
+        if: steps.aws-check.outputs.enabled == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ fromJSON(inputs.config_json).deployment.aws_region || 'us-east-1' }}
+
+      - name: Log in to Amazon ECR
+        if: steps.aws-check.outputs.enabled == 'true'
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Build and optionally push immutable service images
         env:
           CFG_JSON: ${{ inputs.config_json }}
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry || '' }}
+          AWS_ENABLED: ${{ steps.aws-check.outputs.enabled }}
+          AWS_REGION: ${{ fromJSON(inputs.config_json).deployment.aws_region || 'us-east-1' }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess
           cfg = json.loads(os.environ["CFG_JSON"])
           services = cfg.get("build", {}).get("services", [])
+          ecr_prefix = cfg.get("deployment", {}).get("ecr_prefix", "").strip("/")
+          ecr_registry = os.environ.get("ECR_REGISTRY", "").strip()
+          aws_enabled = os.environ.get("AWS_ENABLED") == "true"
+          aws_region = os.environ.get("AWS_REGION", "us-east-1")
+          sha_tag = os.environ["GITHUB_SHA"]
+
           for svc in services:
               df = svc.get("dockerfile")
-              if df and os.path.isfile(df):
-                  tag = f"local/{svc['name']}:{os.environ['GITHUB_SHA'][:12]}"
-                  print(f"Building {tag} from {df}")
-                  subprocess.run(["docker", "build", "-t", tag, "-f", df, svc["path"]], check=True)
+              if not (df and os.path.isfile(df)):
+                  continue
+              img_name = svc.get("image_name") or svc["name"]
+              repo_name = f"{ecr_prefix}/{img_name}" if ecr_prefix else img_name
+              local_tag = f"local/{img_name}:{sha_tag[:12]}"
+              print(f"Building {local_tag} from {df}")
+              subprocess.run(["docker", "build", "-t", local_tag, "-f", df, svc["path"]], check=True)
+
+              if aws_enabled and ecr_registry and os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+                  # Ensure ECR repo exists with immutable tags & AES256 encryption
+                  desc = subprocess.run(
+                      ["aws", "ecr", "describe-repositories", "--repository-names", repo_name, "--region", aws_region],
+                      capture_output=True,
+                  )
+                  if desc.returncode != 0:
+                      subprocess.run(
+                          [
+                              "aws", "ecr", "create-repository",
+                              "--repository-name", repo_name,
+                              "--image-tag-mutability", "IMMUTABLE",
+                              "--image-scanning-configuration", "scanOnPush=true",
+                              "--encryption-configuration", "encryptionType=AES256",
+                              "--region", aws_region,
+                          ],
+                          check=True,
+                      )
+                  remote_tag = f"{ecr_registry}/{repo_name}:{sha_tag}"
+                  subprocess.run(["docker", "tag", local_tag, remote_tag], check=True)
+                  subprocess.run(["docker", "push", remote_tag], check=True)
           PY
 
       - name: Lint and render Helm chart when Kubernetes runtime is configured
@@ -76,23 +136,61 @@ jobs:
     environment: staging
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check deployment target credentials (EKS OIDC vs Kubeconfig)
+        id: target-check
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          EKS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.eks_cluster_name || '' }}
+        run: |
+          echo "use_eks=$([ -n "$AWS_ROLE_ARN" ] && [ -n "$EKS_CLUSTER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "use_kubeconfig=$([ -n "$KUBECONFIG_B64" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials for EKS Staging
+        if: steps.target-check.outputs.use_eks == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ fromJSON(inputs.config_json).deployment.aws_region || 'us-east-1' }}
+
       - name: Deploy to Staging (${{ fromJSON(inputs.config_json).deployment.runtime }})
         env:
           RUNTIME: ${{ fromJSON(inputs.config_json).deployment.runtime }}
           CHART_PATH: ${{ fromJSON(inputs.config_json).deployment.chart_path || 'deploy/helm' }}
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          USE_EKS: ${{ steps.target-check.outputs.use_eks }}
+          USE_KUBECONFIG: ${{ steps.target-check.outputs.use_kubeconfig }}
+          AWS_REGION: ${{ fromJSON(inputs.config_json).deployment.aws_region || 'us-east-1' }}
+          EKS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.eks_cluster_name || '' }}
+          ECR_REGISTRY: ${{ needs.package-and-validate.outputs.ecr_registry || fromJSON(inputs.config_json).deployment.registry || '' }}
+          ECR_PREFIX: ${{ fromJSON(inputs.config_json).deployment.ecr_prefix || '' }}
         run: |
           echo "Target runtime: $RUNTIME (staging)"
-          if [ -n "$KUBECONFIG_B64" ] && [[ "$RUNTIME" == kubernetes* ]]; then
+          if [ "$USE_EKS" = "true" ]; then
+            aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER"
+          elif [ "$USE_KUBECONFIG" = "true" ]; then
             mkdir -p ~/.kube
             echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
-            helm upgrade --install app-staging "$CHART_PATH" \
-              -f "$CHART_PATH/values-staging.yaml" \
-              --set image.tag="${GITHUB_SHA}" \
-              --atomic --wait --timeout 5m
           else
-            echo "Staging dry-run validated (configure KUBECONFIG_B64 or cloud OIDC for live cluster push)."
+            echo "Staging dry-run validated (set AWS_ROLE_ARN + deployment.eks_cluster_name or KUBECONFIG_B64 for live EKS push)."
+            exit 0
           fi
+
+          REGISTRY_FULL="${ECR_REGISTRY}"
+          if [ -n "$ECR_PREFIX" ] && [ -n "$ECR_REGISTRY" ]; then
+            REGISTRY_FULL="${ECR_REGISTRY}/${ECR_PREFIX}"
+          fi
+          helm upgrade --install app-staging "$CHART_PATH" \
+            --namespace staging --create-namespace \
+            -f "$CHART_PATH/values-staging.yaml" \
+            ${REGISTRY_FULL:+--set image.registry="$REGISTRY_FULL"} \
+            --set image.tag="${GITHUB_SHA}" \
+            --atomic --wait --timeout 5m
+
+          for deploy in $(kubectl get deployments -n staging -o name); do
+            kubectl rollout status "$deploy" -n staging --timeout=120s
+          done
 
   production-gate:
     needs: deploy-staging
@@ -118,26 +216,64 @@ jobs:
           python3 platform/scripts/gate_enforcer.py --actor "$GATE_ACTOR" --association OWNER --strict-codeowners
 
   deploy-production:
-    needs: production-gate
-    if: fromJSON(inputs.config_json).deployment.runtime != 'none'
+    needs: [package-and-validate, production-gate]
+    if: fromJSON(inputs.config_json).deployment.runtime != 'none' && contains(fromJSON(inputs.allowed_deploy_envs_json), 'production')
     runs-on: ubuntu-latest
     environment: production
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check deployment target credentials (EKS OIDC vs Kubeconfig)
+        id: target-check
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          EKS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.eks_cluster_name || '' }}
+        run: |
+          echo "use_eks=$([ -n "$AWS_ROLE_ARN" ] && [ -n "$EKS_CLUSTER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "use_kubeconfig=$([ -n "$KUBECONFIG_B64" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials for EKS Production
+        if: steps.target-check.outputs.use_eks == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ fromJSON(inputs.config_json).deployment.aws_region || 'us-east-1' }}
+
       - name: Deploy to Production (${{ fromJSON(inputs.config_json).deployment.runtime }})
         env:
           RUNTIME: ${{ fromJSON(inputs.config_json).deployment.runtime }}
           CHART_PATH: ${{ fromJSON(inputs.config_json).deployment.chart_path || 'deploy/helm' }}
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          USE_EKS: ${{ steps.target-check.outputs.use_eks }}
+          USE_KUBECONFIG: ${{ steps.target-check.outputs.use_kubeconfig }}
+          AWS_REGION: ${{ fromJSON(inputs.config_json).deployment.aws_region || 'us-east-1' }}
+          EKS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.eks_cluster_name || '' }}
+          ECR_REGISTRY: ${{ needs.package-and-validate.outputs.ecr_registry || fromJSON(inputs.config_json).deployment.registry || '' }}
+          ECR_PREFIX: ${{ fromJSON(inputs.config_json).deployment.ecr_prefix || '' }}
         run: |
           echo "Target runtime: $RUNTIME (production)"
-          if [ -n "$KUBECONFIG_B64" ] && [[ "$RUNTIME" == kubernetes* ]]; then
+          if [ "$USE_EKS" = "true" ]; then
+            aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER"
+          elif [ "$USE_KUBECONFIG" = "true" ]; then
             mkdir -p ~/.kube
             echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
-            helm upgrade --install app-prod "$CHART_PATH" \
-              -f "$CHART_PATH/values-production.yaml" \
-              --set image.tag="${GITHUB_SHA}" \
-              --atomic --wait --timeout 5m
           else
-            echo "Production dry-run validated (configure KUBECONFIG_B64 or cloud OIDC for live cluster push)."
+            echo "Production dry-run validated (set AWS_ROLE_ARN + deployment.eks_cluster_name or KUBECONFIG_B64 for live EKS push)."
+            exit 0
           fi
+
+          REGISTRY_FULL="${ECR_REGISTRY}"
+          if [ -n "$ECR_PREFIX" ] && [ -n "$ECR_REGISTRY" ]; then
+            REGISTRY_FULL="${ECR_REGISTRY}/${ECR_PREFIX}"
+          fi
+          helm upgrade --install app-prod "$CHART_PATH" \
+            --namespace production --create-namespace \
+            -f "$CHART_PATH/values-production.yaml" \
+            ${REGISTRY_FULL:+--set image.registry="$REGISTRY_FULL"} \
+            --set image.tag="${GITHUB_SHA}" \
+            --atomic --wait --timeout 5m
+
+          for deploy in $(kubectl get deployments -n production -o name); do
+            kubectl rollout status "$deploy" -n production --timeout=120s
+          done
