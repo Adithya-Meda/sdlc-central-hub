@@ -211,19 +211,24 @@ jobs:
           ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
         run: |
           cd app
-          if [ -n "$(git status --porcelain -- ':!.sdlc-agent-output.md')" ]; then
+          if [ -f .sdlc-agent-output.md ]; then
+            mv -f .sdlc-agent-output.md ../sdlc-agent-output.md
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git checkout -B "$BRANCH"
-            git add -A -- ':!.sdlc-agent-output.md'
-            git commit -m "chore(sdlc): agent updates for #${ISSUE_NUM}"
-            git push -u origin "$BRANCH"
-            if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')" ]; then
-              gh pr create --head "$BRANCH" --base "$BASE" \
-                --title "chore(sdlc): resolve issue #${ISSUE_NUM}" \
-                --body "Automated PR generated under central policy and repo copilot-instructions.md. Human approval required to merge."
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(sdlc): agent updates for #${ISSUE_NUM}"
+              git push -u origin "$BRANCH"
+              if [ -z "$(gh pr list --repo "${{ github.repository }}" --head "$BRANCH" --state open --json number --jq '.[0].number')" ]; then
+                gh pr create --repo "${{ github.repository }}" --head "$BRANCH" --base "$BASE" \
+                  --title "chore(sdlc): resolve issue #${ISSUE_NUM}" \
+                  --body "Automated PR generated under central policy and repo copilot-instructions.md. Human approval required to merge."
+              fi
             fi
           fi
-          if [ -f .sdlc-agent-output.md ]; then
-            gh issue comment "$ISSUE_NUM" --body-file .sdlc-agent-output.md || true
+          if [ -f ../sdlc-agent-output.md ]; then
+            gh issue comment "$ISSUE_NUM" --repo "${{ github.repository }}" --body-file ../sdlc-agent-output.md || true
           fi
