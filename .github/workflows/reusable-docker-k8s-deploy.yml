@@ -182,8 +182,8 @@ jobs:
         run: |
           echo "Target runtime: $RUNTIME (staging)"
           if [ "$USE_ECS" = "true" ]; then
-            EXEC_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.executionRoleArn' --output text)
-            TASK_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.taskRoleArn' --output text)
+            export EXEC_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.executionRoleArn' --output text)
+            export TASK_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.taskRoleArn' --output text)
             python3 - <<'PY'
           import os, pathlib
           tpl = pathlib.Path(os.environ["TD_TPL"]).read_text(encoding="utf-8")
@@ -302,8 +302,8 @@ jobs:
         run: |
           echo "Target runtime: $RUNTIME (production)"
           if [ "$USE_ECS" = "true" ]; then
-            EXEC_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.executionRoleArn' --output text)
-            TASK_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.taskRoleArn' --output text)
+            export EXEC_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.executionRoleArn' --output text)
+            export TASK_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.taskRoleArn' --output text)
             python3 - <<'PY'
           import os, pathlib
           tpl = pathlib.Path(os.environ["TD_TPL"]).read_text(encoding="utf-8")
