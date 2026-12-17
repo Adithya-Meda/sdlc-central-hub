@@ -16,6 +16,8 @@ from agent_slash_runner import (  # noqa: E402
     COMMAND_TO_ROLE,
     COMMENT_ONLY_COMMANDS,
     PR_CREATING_COMMANDS,
+    build_human_approval_comment,
+    extract_latest_design_verdict,
     format_comment_markdown,
     load_layered_instructions,
     safe_write_blocks,
@@ -314,6 +316,29 @@ class PlatformTests(unittest.TestCase):
         self.assertIn("### Applied File Changes", rendered_impl)
         self.assertIn("`services/advisor-service/src/advisor.js`", rendered_impl)
         self.assertIn("### Blocked by Policy Guardrails", rendered_impl)
+
+    def test_pre_approval_verdict_and_human_approve_gate(self) -> None:
+        branch_spec = {"branch": "feature_v1.0.2", "target_base": "main"}
+        passed_ctx = "## Design Review Audit — Issue #23\n- **Verdict:** `PASS`"
+        self.assertEqual(extract_latest_design_verdict(passed_ctx), "PASS")
+        approved_md = build_human_approval_comment(
+            "23", branch_spec, "Adithya-Meda", "OWNER", passed_ctx
+        )
+        self.assertIn("`APPROVED`", approved_md)
+        self.assertIn("Ready for `/implement`: `YES`", approved_md)
+
+        blocked_ctx = "## Design Review Audit — Issue #23\n- **Verdict:** `CHANGES_REQUESTED`"
+        pending_md = build_human_approval_comment(
+            "23", branch_spec, "Adithya-Meda", "OWNER", blocked_ctx
+        )
+        self.assertIn("`PENDING_REMEDIATION`", pending_md)
+        self.assertIn("Ready for `/implement`: `NO`", pending_md)
+
+        waived_md = build_human_approval_comment(
+            "23", branch_spec, "Adithya-Meda", "OWNER", blocked_ctx, "override"
+        )
+        self.assertIn("`APPROVED`", waived_md)
+        self.assertIn("Ready for `/implement`: `YES`", waived_md)
 
 
 if __name__ == "__main__":

@@ -46,9 +46,6 @@ description: Enterprise solutions architect producing implementation-ready techn
 
 ### Rollback Strategy
 - ...
-
-### Next Step
-- Comment `/approve` on this issue (runs human authorization and automated design review) before running `/implement`.
 ```
 
 ## 5. Escalation Rules

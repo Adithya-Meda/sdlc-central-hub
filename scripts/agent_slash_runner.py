@@ -48,6 +48,70 @@ OUTER_MD_FENCE_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
+AUDIT_VERDICT_RE = re.compile(
+    r"\*\*Verdict:\*\*\s*`?(PASS|CHANGES_REQUESTED|BLOCKED|APPROVED)`?",
+    re.IGNORECASE,
+)
+
+
+def extract_latest_design_verdict(comments_ctx: str) -> str:
+    """Return the most recent Design Review Audit verdict found in thread comments, or ''."""
+    matches = AUDIT_VERDICT_RE.findall(comments_ctx or "")
+    return matches[-1].upper() if matches else ""
+
+
+def build_human_approval_comment(
+    issue_number: str,
+    branch_spec: dict[str, str],
+    gate_actor: str,
+    gate_assoc: str,
+    comments_ctx: str,
+    extra_args: str = "",
+) -> str:
+    """Record human /approve sign-off once pre-approval design audit is clear (or overridden)."""
+    if not gate_actor:
+        return (
+            f"## Human Design Approval — Issue #{issue_number}\n"
+            "- **Verdict:** `BLOCKED`\n"
+            "- **Reason:** No verified human maintainer was passed from the authorization gate.\n\n"
+            "### Gate Status\n"
+            "- Ready for `/implement`: `NO`"
+        )
+
+    latest_verdict = extract_latest_design_verdict(comments_ctx)
+    has_override = bool(
+        re.search(r"\b(override|force|waive|accept)\b", extra_args or "", re.IGNORECASE)
+    )
+    if latest_verdict in {"CHANGES_REQUESTED", "BLOCKED"} and not has_override:
+        return (
+            f"## Human Design Approval — Issue #{issue_number}\n"
+            f"- **Verdict:** `PENDING_REMEDIATION`\n"
+            f"- **Authorized Human Actor:** `@{gate_actor}` ({gate_assoc or 'MAINTAINER'})\n"
+            f"- **Pre-Approval Design Audit:** `{latest_verdict}`\n\n"
+            "### Gate Status\n"
+            "- Ready for `/implement`: `NO`\n\n"
+            "The pre-approval design audit flagged unresolved items above. "
+            "Re-run `/design` to resolve them, or comment `/approve override` to explicitly waive and proceed."
+        )
+
+    audit_note = (
+        "`PASS` (from `/design` audit)"
+        if latest_verdict == "PASS"
+        else f"`WAIVED_BY_HUMAN` (previous audit: `{latest_verdict}`)"
+        if latest_verdict in {"CHANGES_REQUESTED", "BLOCKED"}
+        else "Human-approved"
+    )
+    return (
+        f"## Human Design Approval — Issue #{issue_number}\n"
+        "- **Verdict:** `APPROVED`\n"
+        f"- **Authorized Human Approver:** `@{gate_actor}` ({gate_assoc or 'MAINTAINER'})\n"
+        f"- **Target Branch Strategy:** `{branch_spec['branch']}` -> `{branch_spec['target_base']}`\n"
+        f"- **Pre-Approval Design Audit:** {audit_note}\n\n"
+        "### Gate Status\n"
+        "- Ready for `/implement`: `YES`\n\n"
+        "Next step: comment `/implement` on this issue to generate the implementation and open the Pull Request."
+    )
+
 
 def format_comment_markdown(
     reply: str,
@@ -314,6 +378,53 @@ def call_copilot_cli(
     return proc.stdout.strip()
 
 
+def invoke_copilot(
+    system_prompt: str,
+    user_prompt: str,
+    token_candidates: list[tuple[str, str]],
+    model: str,
+    use_custom_models_url: bool,
+    has_cli: bool,
+    repo_root: Path,
+) -> tuple[str | None, list[str]]:
+    """Run Copilot CLI or custom Models endpoint across ordered token candidates."""
+    errors: list[str] = []
+    for env_name, tok in token_candidates:
+        try:
+            if has_cli and not use_custom_models_url:
+                reply = call_copilot_cli(
+                    system_prompt,
+                    user_prompt,
+                    tok,
+                    model=model,
+                    repo_root=repo_root,
+                )
+            else:
+                reply = call_copilot_models(
+                    system_prompt,
+                    user_prompt,
+                    tok,
+                    model=model or "openai/gpt-4.1",
+                )
+            if reply and reply.strip():
+                return reply, errors
+            errors.append(f"{env_name}: empty output")
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            errors.append(f"{env_name}: HTTP {exc.code} {err_body}")
+        except (
+            FileNotFoundError,
+            subprocess.SubprocessError,
+            urllib.error.URLError,
+            RuntimeError,
+            KeyError,
+            IndexError,
+            json.JSONDecodeError,
+        ) as exc:
+            errors.append(f"{env_name}: {exc}")
+    return None, errors
+
+
 def call_copilot_models(
     system_prompt: str,
     user_prompt: str,
@@ -457,6 +568,30 @@ def main() -> int:
         )
         return 0
 
+    if cmd == "/approve" and not args.dry_run:
+        approval_md = build_human_approval_comment(
+            str(args.issue_number),
+            branch_spec,
+            gate_actor,
+            gate_assoc,
+            comments_ctx,
+            extra_args,
+        )
+        summary_path = args.repo_root / ".sdlc-agent-output.md"
+        summary_path.write_text(approval_md, encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "role": role,
+                    "branch": branch_spec,
+                    "instruction_source": instruction_source,
+                    "written": [],
+                    "blocked": [],
+                }
+            )
+        )
+        return 0
+
     token_candidates: list[tuple[str, str]] = []
     seen_tokens: set[str] = set()
     for env_name in ("COPILOT_GITHUB_TOKEN", "GH_MODELS_TOKEN", "GITHUB_TOKEN"):
@@ -471,43 +606,50 @@ def main() -> int:
     model = os.environ.get("COPILOT_MODEL", "").strip()
     use_custom_models_url = bool(os.environ.get("GITHUB_MODELS_URL", "").strip())
     has_cli = bool(os.environ.get("COPILOT_CLI_BIN") or shutil.which("copilot"))
-    reply: str | None = None
-    errors: list[str] = []
-    for env_name, tok in token_candidates:
-        try:
-            if has_cli and not use_custom_models_url:
-                reply = call_copilot_cli(
-                    system_prompt,
-                    user_prompt,
-                    tok,
-                    model=model,
-                    repo_root=args.repo_root,
-                )
-            else:
-                reply = call_copilot_models(
-                    system_prompt,
-                    user_prompt,
-                    tok,
-                    model=model or "openai/gpt-4.1",
-                )
-            break
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
-            errors.append(f"{env_name}: HTTP {exc.code} {err_body}")
-        except (
-            FileNotFoundError,
-            subprocess.SubprocessError,
-            urllib.error.URLError,
-            RuntimeError,
-            KeyError,
-            IndexError,
-            json.JSONDecodeError,
-        ) as exc:
-            errors.append(f"{env_name}: {exc}")
+    reply, errors = invoke_copilot(
+        system_prompt,
+        user_prompt,
+        token_candidates,
+        model,
+        use_custom_models_url,
+        has_cli,
+        args.repo_root,
+    )
 
-    if reply is None or not reply.strip():
+    if reply is None:
         print(f"Copilot inference failed: {' | '.join(errors) or 'empty output'}", file=sys.stderr)
         return 1
+
+    if cmd == "/design":
+        review_sys, _ = load_layered_instructions(
+            args.repo_root.resolve(),
+            args.platform_root.resolve(),
+            "design-review",
+            resolved,
+        )
+        review_user = (
+            f"Audit the Technical Design Spec below for Issue/PR #{args.issue_number}: {args.issue_title}.\n"
+            f"Resolved Target Branch: {branch_spec['branch']} -> {branch_spec['target_base']}\n\n"
+            f"Issue Context:\n{args.issue_body}\n"
+            f"{thread_block}\n\n"
+            f"Proposed Technical Design Spec:\n{reply}\n\n"
+            "IMPORTANT AUDIT POLICY: Evaluate whether the Technical Design Spec itself addresses "
+            "requirements, OWASP/CSP security, compatibility, and tests. Do NOT mark CHANGES_REQUESTED "
+            "merely because pre-implementation legacy code has not been changed yet if the design explicitly "
+            "plans that remediation for /implement. Return well-formatted GitHub Markdown directly without "
+            "wrapping in ```file:...``` or ```markdown``` fences."
+        )
+        review_reply, _ = invoke_copilot(
+            review_sys,
+            review_user,
+            token_candidates,
+            model,
+            use_custom_models_url,
+            has_cli,
+            args.repo_root,
+        )
+        if review_reply:
+            reply = f"{format_comment_markdown(reply, cmd)}\n\n---\n\n{format_comment_markdown(review_reply, cmd)}"
 
     if cmd in COMMENT_ONLY_COMMANDS:
         written, blocked = [], []
