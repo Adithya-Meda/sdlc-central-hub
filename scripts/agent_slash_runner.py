@@ -189,7 +189,7 @@ def call_copilot_cli(
     system_prompt: str,
     user_prompt: str,
     token: str,
-    model: str = "gpt-4.1",
+    model: str = "",
     repo_root: Path | None = None,
 ) -> str:
     """Invoke official GitHub Copilot CLI (@github/copilot) in read-only prompt mode."""
@@ -208,14 +208,14 @@ def call_copilot_cli(
         "-s",
         "--no-ask-user",
         "--disable-builtin-mcps",
-        "--model",
-        cli_model,
         "--allow-all-tools",
         "--deny-tool",
         "write",
         "--deny-tool",
         "shell",
     ]
+    if cli_model and cli_model != "auto":
+        cmd.extend(["--model", cli_model])
     if repo_root is not None:
         cmd.extend(["--add-dir", str(repo_root.resolve())])
 
@@ -352,7 +352,7 @@ def main() -> int:
         print("COPILOT_GITHUB_TOKEN, GH_MODELS_TOKEN, or GITHUB_TOKEN is required.", file=sys.stderr)
         return 1
 
-    model = os.environ.get("COPILOT_MODEL", "gpt-4.1")
+    model = os.environ.get("COPILOT_MODEL", "").strip()
     use_custom_models_url = bool(os.environ.get("GITHUB_MODELS_URL", "").strip())
     has_cli = bool(os.environ.get("COPILOT_CLI_BIN") or shutil.which("copilot"))
     reply: str | None = None
@@ -368,7 +368,12 @@ def main() -> int:
                     repo_root=args.repo_root,
                 )
             else:
-                reply = call_copilot_models(system_prompt, user_prompt, tok, model=model)
+                reply = call_copilot_models(
+                    system_prompt,
+                    user_prompt,
+                    tok,
+                    model=model or "openai/gpt-4.1",
+                )
             break
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")[:500]
