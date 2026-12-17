@@ -216,7 +216,13 @@ def call_copilot_models(
         },
     )
     with urllib.request.urlopen(req, timeout=90) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+        raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Invalid JSON from {endpoint} (HTTP {resp.status}): {raw[:300]!r}"
+            ) from exc
     return body["choices"][0]["message"]["content"]
 
 
@@ -281,20 +287,32 @@ def main() -> int:
         )
         return 0
 
-    token = (
-        os.environ.get("GH_MODELS_TOKEN")
-        or os.environ.get("COPILOT_GITHUB_TOKEN")
-        or os.environ.get("GITHUB_TOKEN", "")
-    )
-    if not token:
+    token_candidates: list[tuple[str, str]] = []
+    seen_tokens: set[str] = set()
+    for env_name in ("GH_MODELS_TOKEN", "COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN"):
+        val = os.environ.get(env_name, "").strip()
+        if val and val not in seen_tokens:
+            seen_tokens.add(val)
+            token_candidates.append((env_name, val))
+    if not token_candidates:
         print("GH_MODELS_TOKEN, COPILOT_GITHUB_TOKEN, or GITHUB_TOKEN is required.", file=sys.stderr)
         return 1
 
-    try:
-        model = os.environ.get("COPILOT_MODEL", "openai/gpt-4.1")
-        reply = call_copilot_models(system_prompt, user_prompt, token, model=model)
-    except (urllib.error.URLError, KeyError, IndexError, json.JSONDecodeError) as exc:
-        print(f"Copilot inference failed: {exc}", file=sys.stderr)
+    model = os.environ.get("COPILOT_MODEL", "openai/gpt-4.1")
+    reply: str | None = None
+    errors: list[str] = []
+    for env_name, tok in token_candidates:
+        try:
+            reply = call_copilot_models(system_prompt, user_prompt, tok, model=model)
+            break
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            errors.append(f"{env_name}: HTTP {exc.code} {err_body}")
+        except (urllib.error.URLError, RuntimeError, KeyError, IndexError, json.JSONDecodeError) as exc:
+            errors.append(f"{env_name}: {exc}")
+
+    if reply is None:
+        print(f"Copilot inference failed: {' | '.join(errors)}", file=sys.stderr)
         return 1
 
     written, blocked = safe_write_blocks(reply, args.repo_root.resolve(), resolved)
