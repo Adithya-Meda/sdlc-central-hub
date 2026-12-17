@@ -12,7 +12,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "rollout"))
 
-from agent_slash_runner import COMMAND_TO_ROLE, load_layered_instructions, safe_write_blocks  # noqa: E402
+from agent_slash_runner import (  # noqa: E402
+    COMMAND_TO_ROLE,
+    COMMENT_ONLY_COMMANDS,
+    PR_CREATING_COMMANDS,
+    format_comment_markdown,
+    load_layered_instructions,
+    safe_write_blocks,
+)
 from gate_enforcer import is_authorized_approver  # noqa: E402
 from load_config import (  # noqa: E402
     get_allowed_deploy_environments,
@@ -270,6 +277,43 @@ class PlatformTests(unittest.TestCase):
                 {"source_branch": "staging", "target_branch": "master", "auto_open_pr": True},
             )
             self.assertIsNone(resolve_promotion_target(cfg, "master"))
+
+    def test_comment_only_commands_and_markdown_formatting(self) -> None:
+        self.assertEqual(COMMENT_ONLY_COMMANDS, {"/research", "/design", "/approve"})
+        self.assertEqual(PR_CREATING_COMMANDS, {"/implement"})
+
+        wrapped = (
+            "Intro line.\n\n"
+            "```file:documentation/features/issue-20-research.md\n"
+            "## Requirement Research Summary\n"
+            "- Item 1\n"
+            "```"
+        )
+        rendered_research = format_comment_markdown(wrapped, "/research")
+        self.assertNotIn("```file:", rendered_research)
+        self.assertIn("## Requirement Research Summary", rendered_research)
+
+        md_wrapped = "```markdown\n## Design Spec\n- Point A\n```"
+        rendered_design = format_comment_markdown(md_wrapped, "/design")
+        self.assertNotIn("```markdown", rendered_design)
+        self.assertIn("## Design Spec", rendered_design)
+
+        impl_reply = (
+            "Implemented requested changes.\n\n"
+            "```file:services/advisor-service/src/advisor.js\n"
+            "console.log('code');\n"
+            "```"
+        )
+        rendered_impl = format_comment_markdown(
+            impl_reply,
+            "/implement",
+            written=["services/advisor-service/src/advisor.js"],
+            blocked=["deploy/helm/ekofuse/templates/ingress-hpa-netpol.yaml (protected path)"],
+        )
+        self.assertNotIn("```file:", rendered_impl)
+        self.assertIn("### Applied File Changes", rendered_impl)
+        self.assertIn("`services/advisor-service/src/advisor.js`", rendered_impl)
+        self.assertIn("### Blocked by Policy Guardrails", rendered_impl)
 
 
 if __name__ == "__main__":

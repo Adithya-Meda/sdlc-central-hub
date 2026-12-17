@@ -30,10 +30,54 @@ COMMAND_TO_ROLE = {
     "/rollback": "release-ops",
 }
 
+COMMENT_ONLY_COMMANDS = {"/research", "/design", "/approve"}
+PR_CREATING_COMMANDS = {"/implement"}
+
 FILE_BLOCK_RE = re.compile(
     r"```file:(?P<path>[^\n\r`]+)\r?\n(?P<content>.*?)```",
     re.DOTALL,
 )
+
+MD_DOC_FILE_BLOCK_RE = re.compile(
+    r"```file:[^\n\r`]*\.md\r?\n(?P<body>.*?)```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+OUTER_MD_FENCE_RE = re.compile(
+    r"^\s*```(?:markdown|md)\s*\r?\n(?P<body>.*)\r?\n```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def format_comment_markdown(
+    reply: str,
+    cmd: str,
+    written: list[str] | None = None,
+    blocked: list[str] | None = None,
+) -> str:
+    """Format agent output as clean GitHub-renderable Markdown for issue/PR comments."""
+    text = (reply or "").strip()
+    outer = OUTER_MD_FENCE_RE.match(text)
+    if outer:
+        text = outer.group("body").strip()
+
+    if cmd in COMMENT_ONLY_COMMANDS:
+        text = MD_DOC_FILE_BLOCK_RE.sub(lambda m: m.group("body").strip(), text)
+        return text.strip()
+
+    prose = FILE_BLOCK_RE.sub("", text).strip()
+    sections: list[str] = []
+    if prose:
+        sections.append(prose)
+    if written:
+        sections.append(
+            "### Applied File Changes\n" + "\n".join(f"- `{p}`" for p in written)
+        )
+    if blocked:
+        sections.append(
+            "### Blocked by Policy Guardrails\n" + "\n".join(f"- `{b}`" for b in blocked)
+        )
+    return "\n\n".join(sections).strip() or f"Completed `{cmd}` with no repository changes."
 
 
 def parse_command(raw_body: str) -> tuple[str, str]:
@@ -320,25 +364,45 @@ def main() -> int:
     )
     gate_actor = os.environ.get("GATE_ACTOR", "").strip()
     gate_assoc = os.environ.get("GATE_ASSOCIATION", "").strip()
+    comments_ctx = os.environ.get("ISSUE_COMMENTS_CONTEXT", "").strip()
     gate_line = (
         f"Verified Human Gate Enforcer Actor: {gate_actor} ({gate_assoc or 'verified'})\n"
         if gate_actor
         else ""
     )
+    thread_block = (
+        f"\nPrior Issue/PR Discussion & Specs:\n{comments_ctx}\n"
+        if comments_ctx
+        else ""
+    )
+    if cmd in COMMENT_ONLY_COMMANDS:
+        output_policy = (
+            "IMPORTANT RUNTIME POLICY: This is a read-only planning/review command. "
+            "You MAY read repository files to verify exact paths, symbols, and conventions, "
+            "but DO NOT modify any files or run shell commands. "
+            "Return well-structured GitHub Markdown directly using headings (`##`, `###`), bullet lists, and tables. "
+            "DO NOT wrap your output in ```file:...``` or ```markdown``` fences."
+        )
+    else:
+        output_policy = (
+            "IMPORTANT RUNTIME POLICY: File write/edit and shell tools are intentionally disabled "
+            "in this runner so central safety guardrails can validate every file before committing. "
+            "You MAY read repository files to verify exact paths, symbols, and conventions, "
+            "but DO NOT attempt to call write, edit, create, or shell tools. "
+            "For EVERY file you create or modify, emit the COMPLETE updated file content directly "
+            "in your response inside fenced blocks formatted strictly as:\n"
+            "```file:relative/path/to/file\n<complete file contents>\n```\n"
+            "Also include a brief human-readable Markdown summary outside the file blocks."
+        )
     user_prompt = (
         f"Command: {cmd} {extra_args}\n"
         f"Issue/PR #{args.issue_number}: {args.issue_title}\n"
         f"Resolved Target Branch: {branch_spec['branch']} -> {branch_spec['target_base']}\n"
         f"Instruction Priority Source: {instruction_source}\n"
         f"{gate_line}\n"
-        f"Context:\n{args.issue_body}\n\n"
-        "IMPORTANT RUNTIME POLICY: File write/edit and shell tools are intentionally disabled "
-        "in this runner so central safety guardrails can validate every file before committing. "
-        "You MAY read repository files to verify exact paths, symbols, and conventions, "
-        "but DO NOT attempt to call write, edit, create, or shell tools. "
-        "For EVERY file you create or modify, emit the COMPLETE updated file content directly "
-        "in your response inside fenced blocks formatted strictly as:\n"
-        "```file:relative/path/to/file\n<complete file contents>\n```"
+        f"Context:\n{args.issue_body}"
+        f"{thread_block}\n\n"
+        f"{output_policy}"
     )
 
     if args.dry_run:
@@ -406,9 +470,13 @@ def main() -> int:
         print(f"Copilot inference failed: {' | '.join(errors) or 'empty output'}", file=sys.stderr)
         return 1
 
-    written, blocked = safe_write_blocks(reply, args.repo_root.resolve(), resolved)
+    if cmd in COMMENT_ONLY_COMMANDS:
+        written, blocked = [], []
+    else:
+        written, blocked = safe_write_blocks(reply, args.repo_root.resolve(), resolved)
+    summary_md = format_comment_markdown(reply, cmd, written=written, blocked=blocked)
     summary_path = args.repo_root / ".sdlc-agent-output.md"
-    summary_path.write_text(reply, encoding="utf-8")
+    summary_path.write_text(summary_md, encoding="utf-8")
     print(
         json.dumps(
             {

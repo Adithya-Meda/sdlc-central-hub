@@ -123,6 +123,16 @@ jobs:
           git -C app fetch origin --prune
           EXISTING_BRANCHES=$(git -C app for-each-ref --format='%(refname:short)' refs/remotes/origin | sed 's|^origin/||' | grep -v '^HEAD$')
 
+          CMD=$(echo "$RAW_CMD" | head -n1 | awk '{print $1}')
+          CAN_OPEN_PR="false"
+          CAN_COMMIT="false"
+          if [ "$CMD" = "/implement" ]; then
+            CAN_OPEN_PR="true"
+            CAN_COMMIT="true"
+          elif [ "$IS_PR" = "true" ] && [[ "$CMD" =~ ^(/test|/docs|/fix-comments|/heal)$ ]]; then
+            CAN_COMMIT="true"
+          fi
+
           if [ "$IS_PR" = "true" ]; then
             TARGET_BRANCH=$(gh pr view "$ISSUE_NUM" --repo "${{ github.repository }}" --json headRefName --jq '.headRefName')
             TARGET_BASE=$(gh pr view "$ISSUE_NUM" --repo "${{ github.repository }}" --json baseRefName --jq '.baseRefName')
@@ -137,16 +147,19 @@ jobs:
               --existing-branches "$EXISTING_BRANCHES")
             TARGET_BRANCH=$(echo "$RESOLVED" | python -c "import sys,json; print(json.load(sys.stdin)['resolved_branch']['branch'])")
             TARGET_BASE=$(echo "$RESOLVED" | python -c "import sys,json; print(json.load(sys.stdin)['resolved_branch']['target_base'])")
-            if git -C app ls-remote --exit-code --heads origin "$TARGET_BRANCH" >/dev/null 2>&1; then
-              git -C app checkout -B "$TARGET_BRANCH" "origin/${TARGET_BRANCH}"
-            else
-              git -C app checkout -B "$TARGET_BRANCH" "origin/${TARGET_BASE}"
+            if [ "$CAN_COMMIT" = "true" ]; then
+              if git -C app ls-remote --exit-code --heads origin "$TARGET_BRANCH" >/dev/null 2>&1; then
+                git -C app checkout -B "$TARGET_BRANCH" "origin/${TARGET_BRANCH}"
+              else
+                git -C app checkout -B "$TARGET_BRANCH" "origin/${TARGET_BASE}"
+              fi
             fi
           fi
-          CMD=$(echo "$RAW_CMD" | head -n1 | awk '{print $1}')
           echo "branch=$TARGET_BRANCH" >> "$GITHUB_OUTPUT"
           echo "base=$TARGET_BASE" >> "$GITHUB_OUTPUT"
           echo "is_promote=$([ "$CMD" = "/promote" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "can_commit=$CAN_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "can_open_pr=$CAN_OPEN_PR" >> "$GITHUB_OUTPUT"
 
       - name: Handle /promote upstream PR hop
         if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'true'
@@ -200,6 +213,24 @@ jobs:
             ISSUE_BODY=$(gh issue view "$ISSUE_NUMBER" --repo "${{ github.repository }}" --json body --jq '.body' || echo "")
             export ISSUE_TITLE ISSUE_BODY
           fi
+          if [ -n "$ISSUE_NUMBER" ]; then
+            ISSUE_COMMENTS_CONTEXT=$(gh api "repos/${{ github.repository }}/issues/${ISSUE_NUMBER}/comments?per_page=15" 2>/dev/null | python -c '
+import json, sys
+try:
+    items = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if isinstance(items, list):
+    parts = []
+    for c in items[-8:]:
+        author = (c.get("user") or {}).get("login", "unknown")
+        body = (c.get("body") or "").strip()
+        if body:
+            parts.append(f"[{author}]:\n{body[:3000]}")
+    print("\n\n---\n\n".join(parts)[-14000:])
+' || echo "")
+            export ISSUE_COMMENTS_CONTEXT
+          fi
           python platform/scripts/agent_slash_runner.py \
             --repo-root app \
             --platform-root platform
@@ -211,12 +242,15 @@ jobs:
           BRANCH: ${{ steps.branch.outputs.branch }}
           BASE: ${{ steps.branch.outputs.base }}
           ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
+          CAN_COMMIT: ${{ steps.branch.outputs.can_commit }}
+          CAN_OPEN_PR: ${{ steps.branch.outputs.can_open_pr }}
+          IS_PR: ${{ github.event.issue.pull_request.url != '' && 'true' || 'false' }}
         run: |
           cd app
           if [ -f .sdlc-agent-output.md ]; then
             mv -f .sdlc-agent-output.md ../sdlc-agent-output.md
           fi
-          if [ -n "$(git status --porcelain)" ]; then
+          if [ "$CAN_COMMIT" = "true" ] && [ -n "$(git status --porcelain)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git checkout -B "$BRANCH"
@@ -224,10 +258,17 @@ jobs:
             if ! git diff --cached --quiet; then
               git commit -m "chore(sdlc): agent updates for #${ISSUE_NUM}"
               git push -u origin "$BRANCH"
-              if [ -z "$(gh pr list --repo "${{ github.repository }}" --head "$BRANCH" --state open --json number --jq '.[0].number')" ]; then
-                gh pr create --repo "${{ github.repository }}" --head "$BRANCH" --base "$BASE" \
+              if [ "$CAN_OPEN_PR" = "true" ] && [ -z "$(gh pr list --repo "${{ github.repository }}" --head "$BRANCH" --state open --json number --jq '.[0].number')" ]; then
+                PR_BODY="Automated PR generated from #${ISSUE_NUM} under central policy and repo copilot-instructions.md. Human approval required to merge."
+                if [ "$IS_PR" = "false" ]; then
+                  PR_BODY="${PR_BODY}"$'\n\n'"Closes #${ISSUE_NUM}"
+                fi
+                PR_URL=$(gh pr create --repo "${{ github.repository }}" --head "$BRANCH" --base "$BASE" \
                   --title "chore(sdlc): resolve issue #${ISSUE_NUM}" \
-                  --body "Automated PR generated under central policy and repo copilot-instructions.md. Human approval required to merge."
+                  --body "$PR_BODY")
+                if [ -n "$PR_URL" ] && [ -f ../sdlc-agent-output.md ]; then
+                  printf '\n\n---\nOpened PR: %s\n' "$PR_URL" >> ../sdlc-agent-output.md
+                fi
               fi
             fi
           fi
