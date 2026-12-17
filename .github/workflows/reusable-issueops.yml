@@ -170,12 +170,23 @@ jobs:
               --body "Upstream promotion PR requested via /promote. Requires status checks and human CODEOWNERS approval."
           fi
 
+      - name: Set up Node.js for Copilot CLI
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install GitHub Copilot CLI
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
+        run: npm install -g @github/copilot
+
       - name: Run layered Copilot slash agent
         if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          COPILOT_MODEL: ${{ vars.GH_AW_MODEL_AGENT_COPILOT || vars.GH_AW_DEFAULT_MODEL_COPILOT || vars.COPILOT_MODEL || 'gpt-4.1' }}
           COMMAND_BODY: ${{ github.event.comment.body || inputs.command }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
           ISSUE_TITLE: ${{ github.event.issue.title || 'task' }}

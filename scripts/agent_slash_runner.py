@@ -6,6 +6,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -183,6 +185,58 @@ def safe_write_blocks(
     return written, blocked
 
 
+def call_copilot_cli(
+    system_prompt: str,
+    user_prompt: str,
+    token: str,
+    model: str = "gpt-4.1",
+    repo_root: Path | None = None,
+) -> str:
+    """Invoke official GitHub Copilot CLI (@github/copilot) in read-only prompt mode."""
+    copilot_bin = os.environ.get("COPILOT_CLI_BIN") or shutil.which("copilot")
+    if not copilot_bin:
+        raise FileNotFoundError("copilot CLI not found in PATH")
+
+    cli_model = model.split("/", 1)[1] if "/" in model else model
+    combined_prompt = (
+        f"System Instructions:\n{system_prompt}\n\n---\n\nUser Task:\n{user_prompt}"
+    )
+    cmd = [
+        copilot_bin,
+        "-p",
+        combined_prompt,
+        "-s",
+        "--no-ask-user",
+        "--disable-builtin-mcps",
+        "--model",
+        cli_model,
+        "--allow-all-tools",
+        "--deny-tool",
+        "write",
+        "--deny-tool",
+        "shell",
+    ]
+    if repo_root is not None:
+        cmd.extend(["--add-dir", str(repo_root.resolve())])
+
+    env = os.environ.copy()
+    env["COPILOT_GITHUB_TOKEN"] = token
+    proc = subprocess.run(
+        cmd,
+        cwd=str(repo_root.resolve()) if repo_root is not None else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=240,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:500]
+        raise RuntimeError(f"copilot CLI exited {proc.returncode}: {detail}")
+    return proc.stdout.strip()
+
+
 def call_copilot_models(
     system_prompt: str,
     user_prompt: str,
@@ -289,30 +343,49 @@ def main() -> int:
 
     token_candidates: list[tuple[str, str]] = []
     seen_tokens: set[str] = set()
-    for env_name in ("GH_MODELS_TOKEN", "COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN"):
+    for env_name in ("COPILOT_GITHUB_TOKEN", "GH_MODELS_TOKEN", "GITHUB_TOKEN"):
         val = os.environ.get(env_name, "").strip()
         if val and val not in seen_tokens:
             seen_tokens.add(val)
             token_candidates.append((env_name, val))
     if not token_candidates:
-        print("GH_MODELS_TOKEN, COPILOT_GITHUB_TOKEN, or GITHUB_TOKEN is required.", file=sys.stderr)
+        print("COPILOT_GITHUB_TOKEN, GH_MODELS_TOKEN, or GITHUB_TOKEN is required.", file=sys.stderr)
         return 1
 
-    model = os.environ.get("COPILOT_MODEL", "openai/gpt-4.1")
+    model = os.environ.get("COPILOT_MODEL", "gpt-4.1")
+    use_custom_models_url = bool(os.environ.get("GITHUB_MODELS_URL", "").strip())
+    has_cli = bool(os.environ.get("COPILOT_CLI_BIN") or shutil.which("copilot"))
     reply: str | None = None
     errors: list[str] = []
     for env_name, tok in token_candidates:
         try:
-            reply = call_copilot_models(system_prompt, user_prompt, tok, model=model)
+            if has_cli and not use_custom_models_url:
+                reply = call_copilot_cli(
+                    system_prompt,
+                    user_prompt,
+                    tok,
+                    model=model,
+                    repo_root=args.repo_root,
+                )
+            else:
+                reply = call_copilot_models(system_prompt, user_prompt, tok, model=model)
             break
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")[:500]
             errors.append(f"{env_name}: HTTP {exc.code} {err_body}")
-        except (urllib.error.URLError, RuntimeError, KeyError, IndexError, json.JSONDecodeError) as exc:
+        except (
+            FileNotFoundError,
+            subprocess.SubprocessError,
+            urllib.error.URLError,
+            RuntimeError,
+            KeyError,
+            IndexError,
+            json.JSONDecodeError,
+        ) as exc:
             errors.append(f"{env_name}: {exc}")
 
-    if reply is None:
-        print(f"Copilot inference failed: {' | '.join(errors)}", file=sys.stderr)
+    if reply is None or not reply.strip():
+        print(f"Copilot inference failed: {' | '.join(errors) or 'empty output'}", file=sys.stderr)
         return 1
 
     written, blocked = safe_write_blocks(reply, args.repo_root.resolve(), resolved)
