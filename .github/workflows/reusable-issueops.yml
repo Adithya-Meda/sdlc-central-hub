@@ -51,6 +51,9 @@ jobs:
       startsWith(github.event.comment.body, '/babysit') ||
       startsWith(github.event.comment.body, '/heal') ||
       startsWith(github.event.comment.body, '/promote') ||
+      startsWith(github.event.comment.body, '/deploy') ||
+      startsWith(github.event.comment.body, '/approve-deploy') ||
+      startsWith(github.event.comment.body, '/rollback') ||
       startsWith(github.event.comment.body, '/pause-ai') ||
       startsWith(github.event.comment.body, '/resume-ai')
     runs-on: ubuntu-latest
@@ -149,7 +152,7 @@ jobs:
           CMD=$(echo "$RAW_CMD" | head -n1 | awk '{print $1}')
           CAN_OPEN_PR="false"
           CAN_COMMIT="false"
-          if [ "$CMD" = "/implement" ]; then
+          if [ "$CMD" = "/implement" ] || [ "$CMD" = "/intent" ] || [ "$CMD" = "/design" ] || [ "$CMD" = "/approve" ]; then
             CAN_OPEN_PR="true"
             CAN_COMMIT="true"
           elif [ "$IS_PR" = "true" ] && [[ "$CMD" =~ ^(/test|/docs|/fix-comments|/babysit|/heal)$ ]]; then
@@ -181,6 +184,12 @@ jobs:
           echo "branch=$TARGET_BRANCH" >> "$GITHUB_OUTPUT"
           echo "base=$TARGET_BASE" >> "$GITHUB_OUTPUT"
           echo "is_promote=$([ "$CMD" = "/promote" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          IS_DEPLOY_CMD="false"
+          if [ "$CMD" = "/deploy" ] || [ "$CMD" = "/approve-deploy" ] || [ "$CMD" = "/rollback" ]; then
+            IS_DEPLOY_CMD="true"
+          fi
+          echo "is_deploy_cmd=$IS_DEPLOY_CMD" >> "$GITHUB_OUTPUT"
+          echo "cmd=$CMD" >> "$GITHUB_OUTPUT"
           echo "can_commit=$CAN_COMMIT" >> "$GITHUB_OUTPUT"
           echo "can_open_pr=$CAN_OPEN_PR" >> "$GITHUB_OUTPUT"
 
@@ -206,18 +215,43 @@ jobs:
               --body "Upstream promotion PR requested via /promote. Requires status checks and human CODEOWNERS approval."
           fi
 
+      - name: Handle /deploy, /approve-deploy, or /rollback
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_deploy_cmd == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
+          CMD: ${{ steps.branch.outputs.cmd }}
+          ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
+          GATE_ACTOR: ${{ github.event.comment.user.login || github.actor }}
+          GATE_ASSOCIATION: ${{ github.event.comment.author_association || 'OWNER' }}
+        run: |
+          python platform/scripts/gate_enforcer.py \
+            --actor "$GATE_ACTOR" \
+            --association "$GATE_ASSOCIATION" \
+            --codeowners app/.github/CODEOWNERS \
+            --strict-codeowners
+          if [ "$CMD" = "/approve-deploy" ]; then
+            gh workflow run sdlc-ci-cd.yml --repo "${{ github.repository }}" -f approve_production=true || true
+            gh issue comment "$ISSUE_NUM" --repo "${{ github.repository }}" --body "Production deployment authorized by \`@${GATE_ACTOR}\` via \`/approve-deploy\`. Dispatched \`sdlc-ci-cd.yml\`." || true
+          elif [ "$CMD" = "/deploy" ]; then
+            gh workflow run sdlc-ci-cd.yml --repo "${{ github.repository }}" -f approve_production=false || true
+            gh issue comment "$ISSUE_NUM" --repo "${{ github.repository }}" --body "Staging deployment requested by \`@${GATE_ACTOR}\` via \`/deploy\`. Dispatched \`sdlc-ci-cd.yml\`." || true
+          elif [ "$CMD" = "/rollback" ]; then
+            gh workflow run sdlc-incident-triage.lock.yml --repo "${{ github.repository }}" || gh workflow run sdlc-ci-cd.yml --repo "${{ github.repository }}" -f rehearse_staging_rollback=true || true
+            gh issue comment "$ISSUE_NUM" --repo "${{ github.repository }}" --body "Rollback & incident triage authorized by \`@${GATE_ACTOR}\` via \`/rollback\`." || true
+          fi
+
       - name: Set up Node.js for Copilot CLI
-        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false' && steps.branch.outputs.is_deploy_cmd == 'false'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
       - name: Install GitHub Copilot CLI
-        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false' && steps.branch.outputs.is_deploy_cmd == 'false'
         run: npm install -g @github/copilot
 
       - name: Run layered Copilot slash agent
-        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false' && steps.branch.outputs.is_deploy_cmd == 'false'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
@@ -239,10 +273,11 @@ jobs:
           fi
           python platform/scripts/agent_slash_runner.py \
             --repo-root app \
-            --platform-root platform
+            --platform-root platform \
+            --persist-stage-artifact
 
       - name: Commit changes and open PR respecting Branch Rulesets
-        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false' && steps.branch.outputs.is_deploy_cmd == 'false'
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
           BRANCH: ${{ steps.branch.outputs.branch }}

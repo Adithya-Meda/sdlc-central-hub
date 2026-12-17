@@ -1,0 +1,35 @@
+name: "Stage 1: Capture Intent"
+description: "Describe a problem, idea, or incident in plain English for AI-native SDLC synthesis into intent.md"
+title: "[Intent]: "
+labels: ["intent"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What cannot users or the team do today? Who is affected?
+      placeholder: Customers cannot check recycling rules for hazardous batteries in the UI...
+    validations:
+      required: true
+  - type: textarea
+    id: proposed_outcome
+    attributes:
+      label: Proposed outcome
+      description: What does better look like?
+    validations:
+      required: true
+  - type: textarea
+    id: affected_systems
+    attributes:
+      label: Affected users and systems
+      description: Which teams, users, APIs, or services are involved?
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints & non-negotiables
+      description: Security, privacy, auth, performance, or compatibility boundaries.
+  - type: textarea
+    id: open_questions
+    attributes:
+      label: Open questions
+      description: Anything that needs clarification before design?

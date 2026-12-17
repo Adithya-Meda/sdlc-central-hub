@@ -156,3 +156,14 @@ jobs:
           if [ -f package-lock.json ]; then npm ci; elif [ -f package.json ]; then npm install --no-audit --no-fund; fi
           if [ -n "$LINT_CMD" ]; then eval "$LINT_CMD"; fi
           if [ -n "$TEST_CMD" ]; then eval "$TEST_CMD"; fi
+
+      - name: Verify UI CSP, asset wiring, and visual check
+        if: matrix.service.name == 'web-ui'
+        run: |
+          git clone --depth 1 --branch "${{ inputs.platform_ref }}" "https://github.com/${{ inputs.platform_repo }}.git" /tmp/sdlc-platform || true
+          if [ -f /tmp/sdlc-platform/scripts/ui_visual_check.py ]; then
+            python3 /tmp/sdlc-platform/scripts/ui_visual_check.py \
+              --repo-root . \
+              --ui-dir "${{ matrix.service.path }}/src" \
+              --screenshot-out "/tmp/ui-preview-${{ matrix.service.name }}.png"
+          fi

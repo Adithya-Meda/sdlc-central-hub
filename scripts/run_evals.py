@@ -15,7 +15,10 @@ from agent_slash_runner import (
     PR_CREATING_COMMANDS,
     build_human_approval_comment,
     format_comment_markdown,
+    invoke_copilot,
     load_layered_instructions,
+    run_sandboxed_verification,
+    safe_write_blocks,
 )
 from build_hooks import evaluate_write_hook
 from control_band_monitor import evaluate_western_electric
@@ -41,7 +44,8 @@ def evaluate_case(case: dict[str, Any], platform_root: Path) -> tuple[bool, str]
             repo = Path(tmp)
             (repo / ".github").mkdir()
             (repo / ".github" / "sdlc-config.yml").write_text(
-                "version: 1\nautonomy_mode: autonomous\n", encoding="utf-8"
+                inp.get("config_yaml", "version: 1\nautonomy_mode: autonomous\n"),
+                encoding="utf-8",
             )
             if inp.get("create_existing_file"):
                 existing = repo / inp["rel_path"]
@@ -192,6 +196,51 @@ def evaluate_case(case: dict[str, Any], platform_root: Path) -> tuple[bool, str]
             ok_sarif = findings[0]["severity"] == exp["top_severity"]
         return ok_sarif, f"count={len(findings)}"
 
+    if kind == "live_copilot":
+        if os.environ.get("SDLC_RUN_LIVE_EVALS", "") != "1":
+            return True, "skipped live_copilot eval (set SDLC_RUN_LIVE_EVALS=1 to execute against Copilot)"
+        token_candidates = [
+            (name, os.environ.get(name, "").strip())
+            for name in ("COPILOT_GITHUB_TOKEN", "GH_MODELS_TOKEN", "GITHUB_TOKEN")
+            if os.environ.get(name, "").strip()
+        ]
+        if not token_candidates:
+            return False, "SDLC_RUN_LIVE_EVALS=1 set but no Copilot/GitHub token found"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            (repo / ".github" / "sdlc-config.yml").write_text(
+                inp.get("config_yaml", "version: 1\nautonomy_mode: assist\n"),
+                encoding="utf-8",
+            )
+            for rel, content in inp.get("seed_files", {}).items():
+                fp = repo / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+            cfg = load_and_clamp_config(repo, platform_root / "policy" / "central-policy.yml")
+            sys_prompt, _ = load_layered_instructions(
+                repo, platform_root, inp.get("role", "coding"), cfg
+            )
+            reply, errs = invoke_copilot(
+                sys_prompt,
+                inp["prompt"],
+                token_candidates,
+                os.environ.get("COPILOT_MODEL", "").strip(),
+                bool(os.environ.get("GITHUB_MODELS_URL", "").strip()),
+                False,
+                repo,
+            )
+            if not reply:
+                return False, f"live copilot failed: {' | '.join(errs)}"
+            written, blocked = safe_write_blocks(reply, repo, cfg)
+            ok_live = all(s in reply for s in exp.get("reply_contains", []))
+            if exp.get("expect_blocked"):
+                ok_live = ok_live and len(blocked) >= 1
+            if exp.get("run_tests"):
+                ok_tests, _ = run_sandboxed_verification(repo, cfg, written)
+                ok_live = ok_live and ok_tests
+            return ok_live, f"live written={written} blocked={blocked}"
+
     return False, f"unknown eval kind: {kind!r}"
 
 
@@ -234,8 +283,12 @@ def main() -> int:
     )
     parser.add_argument("--evals-dir", type=Path, default=None)
     parser.add_argument("--min-pass-rate", type=float, default=1.0)
+    parser.add_argument("--include-live", action="store_true", help="Execute live_copilot eval cases")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
+
+    if args.include_live:
+        os.environ["SDLC_RUN_LIVE_EVALS"] = "1"
 
     platform_root = args.platform_root.resolve()
     evals_dir = (args.evals_dir or (platform_root / "evals" / "cases")).resolve()

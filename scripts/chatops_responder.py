@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +63,63 @@ def evaluate_chatops_request(
     }
 
 
+def post_slack_reply(
+    *,
+    slack_token: str,
+    channel_id: str,
+    text: str,
+    thread_ts: str = "",
+) -> dict[str, Any]:
+    """Post a ChatOps reply to Slack via chat.postMessage when SLACK_BOT_TOKEN and channel_id exist."""
+    if not slack_token or not channel_id:
+        return {"sent": False, "reason": "slack_token or channel_id not provided"}
+    body: dict[str, Any] = {"channel": channel_id, "text": text}
+    if thread_ts:
+        body["thread_ts"] = thread_ts
+    req = urllib.request.Request(
+        "https://slack.com/api/chat.postMessage",
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {slack_token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "sdlc-chatops-responder",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return {"sent": bool(res.get("ok")), "response": res}
+    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        return {"sent": False, "reason": str(exc)}
+
+
+def trigger_rollback_workflow(repo: str, workflow_file: str = "sdlc-ci-cd.yml") -> dict[str, Any]:
+    """Dispatch the rehearsed rollback workflow via gh CLI when authorized."""
+    if not repo:
+        return {"dispatched": False, "reason": "GITHUB_REPOSITORY not set"}
+    proc = subprocess.run(
+        [
+            "gh",
+            "workflow",
+            "run",
+            workflow_file,
+            "--repo",
+            repo,
+            "-f",
+            "rehearse_staging_rollback=true",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {
+        "dispatched": proc.returncode == 0,
+        "workflow": workflow_file,
+        "detail": (proc.stdout or proc.stderr).strip(),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Handle Stage 6 ChatOps incident command.")
     parser.add_argument("--repo-root", type=Path, default=Path("."))
@@ -66,6 +127,9 @@ def main() -> int:
     parser.add_argument("--association", default="MEMBER")
     parser.add_argument("--message", required=True)
     parser.add_argument("--codeowners", type=Path, default=None)
+    parser.add_argument("--channel-id", default=os.environ.get("SLACK_CHANNEL_ID", ""))
+    parser.add_argument("--thread-ts", default=os.environ.get("SLACK_THREAD_TS", ""))
+    parser.add_argument("--dispatch-rollback", action="store_true")
     parser.add_argument("--write-lesson-on-rollback", action="store_true")
     args = parser.parse_args()
 
@@ -77,6 +141,10 @@ def main() -> int:
         message=args.message,
         codeowners_path=co_path,
     )
+    if args.dispatch_rollback and result["action"] == "execute_rollback":
+        result["rollback_dispatch"] = trigger_rollback_workflow(
+            os.environ.get("GITHUB_REPOSITORY", "").strip()
+        )
     if args.write_lesson_on_rollback and result["action"] == "execute_rollback":
         lesson_info = generate_postmortem_artifacts(
             root,
@@ -87,6 +155,15 @@ def main() -> int:
             expected_guardrail="Ensure post-deploy 5xx breaches > 3sigma trigger rollback before production impact.",
         )
         result["postmortem"] = lesson_info
+
+    slack_token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+    if slack_token and args.channel_id:
+        result["slack"] = post_slack_reply(
+            slack_token=slack_token,
+            channel_id=args.channel_id,
+            text=result["reply"],
+            thread_ts=args.thread_ts,
+        )
 
     print(json.dumps(result, indent=2))
     return 0 if result["action"] != "deny_rollback" else 1

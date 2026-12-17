@@ -8,7 +8,9 @@ import math
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +117,75 @@ def fetch_github_ci_failure_series(repo: str, token: str, buckets: int = 10) -> 
     return rates[-buckets:]
 
 
+def fetch_github_pr_cycle_series(repo: str, token: str, buckets: int = 8) -> list[float]:
+    """Build deterministic PR cycle-time (hours) buckets from recently merged GitHub PRs."""
+    if not repo or not token:
+        return []
+    api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    url = f"{api_url}/repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=50"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "sdlc-control-band-monitor",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            pulls = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, json.JSONDecodeError, OSError):
+        return []
+
+    durations: list[float] = []
+    for pr in reversed(pulls):
+        created = pr.get("created_at")
+        merged = pr.get("merged_at")
+        if not (created and merged):
+            continue
+        try:
+            t0 = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            t1 = datetime.fromisoformat(merged.replace("Z", "+00:00"))
+            hours = max(0.01, (t1 - t0).total_seconds() / 3600.0)
+            durations.append(round(hours, 2))
+        except ValueError:
+            continue
+    return durations[-buckets:] if len(durations) >= 4 else []
+
+
+def fetch_prometheus_5xx_series(prom_url: str, query: str, step_minutes: int = 60) -> list[float]:
+    """Query Prometheus query_range for post_deploy_5xx_rate when PROMETHEUS_URL is configured."""
+    if not prom_url or not query:
+        return []
+    now_ts = int(datetime.now().timestamp())
+    start_ts = now_ts - (24 * 3600)
+    params = urllib.parse.urlencode(
+        {"query": query, "start": str(start_ts), "end": str(now_ts), "step": f"{step_minutes * 60}s"}
+    )
+    url = f"{prom_url.rstrip('/')}/api/v1/query_range?{params}"
+    headers = {"Accept": "application/json", "User-Agent": "sdlc-control-band-monitor"}
+    prom_token = os.environ.get("PROMETHEUS_BEARER_TOKEN", "").strip()
+    if prom_token:
+        headers["Authorization"] = f"Bearer {prom_token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, json.JSONDecodeError, OSError):
+        return []
+    results = (payload.get("data") or {}).get("result") or []
+    if not results:
+        return []
+    values = results[0].get("values") or []
+    series: list[float] = []
+    for _, raw_val in values:
+        try:
+            series.append(round(float(raw_val), 4))
+        except (TypeError, ValueError):
+            continue
+    return series[-12:]
+
+
 def evaluate_bands_config(
     bands_cfg: dict[str, Any],
     observed_series: dict[str, list[float]],
@@ -164,6 +235,17 @@ def main() -> int:
         ci_series = fetch_github_ci_failure_series(args.repo, token)
         if ci_series:
             observed["ci_failure_rate"] = ci_series
+        pr_series = fetch_github_pr_cycle_series(args.repo, token)
+        if pr_series:
+            observed["pr_cycle_time_hours"] = pr_series
+        prom_url = os.environ.get("PROMETHEUS_URL", "").strip()
+        prom_query = os.environ.get(
+            "PROMETHEUS_5XX_QUERY",
+            "sum(rate(http_requests_total{status=~'5..'}[5m])) / clamp_min(sum(rate(http_requests_total[5m])), 1)",
+        ).strip()
+        five_xx = fetch_prometheus_5xx_series(prom_url, prom_query)
+        if five_xx:
+            observed["post_deploy_5xx_rate"] = five_xx
 
     report = evaluate_bands_config(bands_cfg, observed)
     rendered = json.dumps(report, indent=2)

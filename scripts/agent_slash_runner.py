@@ -365,6 +365,113 @@ def run_sandboxed_verification(
     return all_ok, results
 
 
+def persist_stage_artifact(
+    cmd: str,
+    repo_root: Path,
+    issue_number: str,
+    issue_title: str,
+    issue_body: str,
+    reply: str,
+    comments_ctx: str,
+) -> list[str]:
+    """Persist Stage 1-3 markdown artifacts (intent.md, spec.md, plan.md) when requested."""
+    docs_dir = repo_root / "documentation" / "features"
+    intent_dir = repo_root / "intent"
+    written: list[str] = []
+
+    if cmd == "/intent":
+        intent_dir.mkdir(parents=True, exist_ok=True)
+        path = intent_dir / f"issue-{issue_number}-intent.md"
+        content = format_comment_markdown(reply, cmd).strip()
+        if not content:
+            content = (
+                f"# Intent: {issue_title}\n"
+                f"- **Issue:** `#{issue_number}`\n\n"
+                f"## Problem\n{(issue_body or '').strip()}\n"
+            )
+        path.write_text(content + "\n", encoding="utf-8")
+        written.append(str(path.relative_to(repo_root).as_posix()))
+    elif cmd == "/design":
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        spec_path = docs_dir / f"issue-{issue_number}-spec.md"
+        spec_path.write_text(format_comment_markdown(reply, cmd).strip() + "\n", encoding="utf-8")
+        written.append(str(spec_path.relative_to(repo_root).as_posix()))
+    elif cmd == "/approve":
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        plan_path = docs_dir / f"issue-{issue_number}-plan.md"
+        if not plan_path.is_file():
+            # Extract backticked file paths from design spec / discussion so verify_plan_sync works before /implement
+            candidates = sorted(
+                {
+                    m.group(1).strip().lstrip("./")
+                    for m in re.finditer(r"`([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]+)`", comments_ctx or "")
+                    if "/" in m.group(1)
+                }
+            )
+            files_block = "\n".join(f"- `{p}`" for p in candidates) if candidates else "- *(To be finalized during `/implement`)*"
+            plan_path.write_text(
+                f"# Plan — Issue #{issue_number}: {issue_title}\n\n"
+                f"## Files that change\n{files_block}\n\n"
+                "## Approval\n"
+                f"Human-approved via `/approve` prior to implementation.\n",
+                encoding="utf-8",
+            )
+            written.append(str(plan_path.relative_to(repo_root).as_posix()))
+    return written
+
+
+def run_code_simplifier_pass(
+    *,
+    repo_root: Path,
+    platform_root: Path,
+    resolved_cfg: dict[str, Any],
+    issue_number: str,
+    issue_title: str,
+    written: list[str],
+    token_candidates: list[tuple[str, str]],
+    model: str,
+    use_custom_models_url: bool,
+    has_cli: bool,
+) -> tuple[list[str], list[str], str]:
+    """Run the Playbook Stage 3 code-simplifier subagent on newly written implementation files."""
+    if not written:
+        return [], [], ""
+    simplifier_sys, _ = load_layered_instructions(
+        repo_root,
+        platform_root,
+        "code-simplifier",
+        resolved_cfg,
+    )
+    files_list = "\n".join(f"- `{p}`" for p in written)
+    simplifier_prompt = (
+        f"Post-implementation simplification pass for Issue #{issue_number}: {issue_title}.\n"
+        f"Modified files:\n{files_list}\n\n"
+        "Strip dead code, unused imports, duplicate logic, and deep nesting while keeping behavior and tests identical. "
+        "Do NOT alter test assertions or protected paths. "
+        "Emit only modified files in ```file:relative/path``` fenced blocks, or reply `NO_CHANGES_NEEDED` if already clean."
+    )
+    simp_reply, _ = invoke_copilot(
+        simplifier_sys,
+        simplifier_prompt,
+        token_candidates,
+        model,
+        use_custom_models_url,
+        has_cli,
+        repo_root,
+    )
+    if not simp_reply or "NO_CHANGES_NEEDED" in simp_reply:
+        return [], [], ""
+    s_written, s_blocked = safe_write_blocks(
+        simp_reply,
+        repo_root,
+        resolved_cfg,
+        task_mode="heal",
+        allow_test_edits=False,
+    )
+    note = format_comment_markdown(simp_reply, "/research", written=s_written, blocked=s_blocked)
+    return s_written, s_blocked, note
+
+
 def write_audit_trail_docs(
     repo_root: Path,
     issue_number: str,
@@ -607,6 +714,7 @@ def main() -> int:
     parser.add_argument("--issue-title", default=os.environ.get("ISSUE_TITLE", "task"))
     parser.add_argument("--issue-body", default=os.environ.get("ISSUE_BODY", ""))
     parser.add_argument("--work-type", default=os.environ.get("WORK_TYPE", "feature"))
+    parser.add_argument("--persist-stage-artifact", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -703,6 +811,17 @@ def main() -> int:
             comments_ctx,
             extra_args,
         )
+        persisted: list[str] = []
+        if args.persist_stage_artifact and "`APPROVED`" in approval_md:
+            persisted = persist_stage_artifact(
+                cmd,
+                args.repo_root.resolve(),
+                str(args.issue_number),
+                args.issue_title,
+                args.issue_body,
+                approval_md,
+                comments_ctx,
+            )
         summary_path = args.repo_root / ".sdlc-agent-output.md"
         summary_path.write_text(approval_md, encoding="utf-8")
         print(
@@ -711,7 +830,7 @@ def main() -> int:
                     "role": role,
                     "branch": branch_spec,
                     "instruction_source": instruction_source,
-                    "written": [],
+                    "written": persisted,
                     "blocked": [],
                 }
             )
@@ -779,6 +898,16 @@ def main() -> int:
 
     if cmd in COMMENT_ONLY_COMMANDS:
         written, blocked = [], []
+        if args.persist_stage_artifact and cmd in {"/intent", "/design"}:
+            written = persist_stage_artifact(
+                cmd,
+                args.repo_root.resolve(),
+                str(args.issue_number),
+                args.issue_title,
+                args.issue_body,
+                reply,
+                comments_ctx,
+            )
         verification_summary = ""
     else:
         task_mode = "heal" if cmd in {"/heal", "/fix-comments", "/babysit"} else args.work_type
@@ -845,6 +974,38 @@ def main() -> int:
                 )
 
         if cmd == "/implement" and written:
+            s_written, s_blocked, s_note = run_code_simplifier_pass(
+                repo_root=args.repo_root.resolve(),
+                platform_root=args.platform_root.resolve(),
+                resolved_cfg=resolved,
+                issue_number=str(args.issue_number),
+                issue_title=args.issue_title,
+                written=written,
+                token_candidates=token_candidates,
+                model=model,
+                use_custom_models_url=use_custom_models_url,
+                has_cli=has_cli,
+            )
+            written.extend(p for p in s_written if p not in written)
+            blocked.extend(s_blocked)
+            if s_written:
+                ok_after_simp, simp_runs = run_sandboxed_verification(
+                    args.repo_root.resolve(), resolved, s_written
+                )
+                if simp_runs:
+                    verification_sections.append(
+                        "### Code Simplifier Pass\n"
+                        + (f"{s_note}\n\n" if s_note else "")
+                        + "\n".join(
+                            f"- `{t['name']}` (`{t['cmd']}`): `{'PASS' if t['ok'] else 'FAIL'}`"
+                            for t in simp_runs
+                        )
+                    )
+                if not ok_after_simp:
+                    verification_sections.append(
+                        "> Warning: Verification failed after code-simplifier pass; review changes carefully."
+                    )
+
             plan_lines = "\n".join(f"- `{p}`" for p in written)
             plan_md = (
                 f"# Plan — Issue #{args.issue_number}\n\n"

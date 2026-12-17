@@ -20,6 +20,7 @@ from agent_slash_runner import (  # noqa: E402
     extract_latest_design_verdict,
     format_comment_markdown,
     load_layered_instructions,
+    persist_stage_artifact,
     safe_write_blocks,
 )
 from build_hooks import evaluate_write_hook  # noqa: E402
@@ -33,11 +34,13 @@ from load_config import (  # noqa: E402
     resolve_branch_spec,
     resolve_promotion_target,
 )
+from mcp_deploy_server import execute_mcp_tool  # noqa: E402
 from normalize_findings import parse_sarif_file  # noqa: E402
 from postmortem_loop import generate_postmortem_artifacts  # noqa: E402
-from run_evals import run_suite  # noqa: E402
+from run_evals import evaluate_case, run_suite  # noqa: E402
 from sdlc_metrics import build_sdlc_metrics_summary  # noqa: E402
 from sync_downstream import load_and_validate_inventory  # noqa: E402
+from ui_visual_check import verify_ui_directory  # noqa: E402
 from verify_plan_sync import check_plan_drift  # noqa: E402
 
 POLICY_PATH = ROOT / "policy" / "central-policy.yml"
@@ -423,6 +426,83 @@ class PlatformTests(unittest.TestCase):
         eval_report = run_suite(ROOT / "evals" / "cases", ROOT)
         self.assertEqual(eval_report["total"], 20)
         self.assertEqual(eval_report["pass_rate"], 1.0)
+
+    def test_stage_artifact_persistence_ui_check_mcp_and_live_eval_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            (repo / ".github" / "CODEOWNERS").write_text("* @Adithya-Meda\n", encoding="utf-8")
+            (repo / ".github" / "sdlc-config.yml").write_text(
+                "version: 1\nautonomy_mode: assist\ndeployment:\n  runtime: ecs_fargate\n",
+                encoding="utf-8",
+            )
+
+            # Stage 1-3 artifact persistence prior to /implement
+            intent_written = persist_stage_artifact(
+                "/intent", repo, "7", "Add recycling lookup", "Problem text", "# Intent: Add lookup", ""
+            )
+            spec_written = persist_stage_artifact(
+                "/design",
+                repo,
+                "7",
+                "Add recycling lookup",
+                "Problem text",
+                "## Design\nTouch `services/web-ui/src/app.js`.",
+                "",
+            )
+            plan_written = persist_stage_artifact(
+                "/approve",
+                repo,
+                "7",
+                "Add recycling lookup",
+                "Problem text",
+                "APPROVED",
+                "Update `services/web-ui/src/app.js`.",
+            )
+            self.assertEqual(intent_written, ["intent/issue-7-intent.md"])
+            self.assertEqual(spec_written, ["documentation/features/issue-7-spec.md"])
+            self.assertEqual(plan_written, ["documentation/features/issue-7-plan.md"])
+
+            # UI CSP and asset-wiring check catches unwired JS and passes clean UI
+            ui_dir = repo / "services" / "web-ui" / "src"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<html><head><meta http-equiv="Content-Security-Policy" content="default-src \'self\'"></head>'
+                '<body><script src="./app.js"></script></body></html>',
+                encoding="utf-8",
+            )
+            (ui_dir / "app.js").write_text("console.log('clean');\n", encoding="utf-8")
+            self.assertTrue(verify_ui_directory(ui_dir)["ok"])
+            (ui_dir / "extra.js").write_text("console.log('unwired');\n", encoding="utf-8")
+            ui_fail = verify_ui_directory(ui_dir)
+            self.assertFalse(ui_fail["ok"])
+            self.assertIn("unwired frontend asset", ui_fail["errors"][0])
+
+            # MCP deploy server enforces CODEOWNERS gate on production approval
+            blocked = execute_mcp_tool(
+                "request_production_approval",
+                {"repo": "Adithya-Meda/ekofuse-sdlc-client", "actor": "github-actions[bot]", "association": "OWNER"},
+                repo_root=repo,
+                policy_path=POLICY_PATH,
+                dry_run=True,
+            )
+            self.assertFalse(blocked["ok"])
+            allowed = execute_mcp_tool(
+                "request_production_approval",
+                {"repo": "Adithya-Meda/ekofuse-sdlc-client", "actor": "Adithya-Meda", "association": "OWNER"},
+                repo_root=repo,
+                policy_path=POLICY_PATH,
+                dry_run=True,
+            )
+            self.assertTrue(allowed["ok"])
+
+            # live_copilot eval skips cleanly when SDLC_RUN_LIVE_EVALS is unset
+            ok_skip, detail = evaluate_case(
+                {"id": "live-demo", "kind": "live_copilot", "input": {"prompt": "hi"}, "expected": {}},
+                ROOT,
+            )
+            self.assertTrue(ok_skip)
+            self.assertIn("skipped live_copilot", detail)
 
 
 if __name__ == "__main__":

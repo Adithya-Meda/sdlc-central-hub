@@ -191,3 +191,86 @@ def record_hook_events(events: list[dict[str, Any]], log_path: Path | None = Non
     with target.open("a", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev) + "\n")
+
+
+def check_staged_git_files(
+    repo_root: Path,
+    policy_path: Path,
+    *,
+    task_mode: str = "feature",
+    allow_test_edits: bool = True,
+) -> tuple[bool, list[dict[str, str]]]:
+    """Run deterministic build hooks across git-staged files (local pre-commit / worktree gate)."""
+    from load_config import load_and_clamp_config
+
+    resolved_cfg = load_and_clamp_config(repo_root, policy_path)
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    staged = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    events: list[dict[str, str]] = []
+    all_ok = True
+
+    for rel in staged:
+        target = repo_root / rel
+        if not target.is_file():
+            continue
+        content = target.read_text(encoding="utf-8", errors="replace")
+        ev = evaluate_write_hook(
+            rel,
+            content,
+            repo_root,
+            resolved_cfg,
+            task_mode=task_mode,
+            allow_test_edits=allow_test_edits,
+        )
+        events.append(ev)
+        if ev["decision"] != "ALLOW":
+            all_ok = False
+            continue
+        syntax_ev = run_post_write_syntax_hook(target)
+        events.append(syntax_ev)
+        if syntax_ev["decision"] != "ALLOW":
+            all_ok = False
+
+    record_hook_events(events)
+    return all_ok, events
+
+
+def main() -> int:
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="Run deterministic SDLC build-time hooks.")
+    parser.add_argument("--repo-root", type=Path, default=Path("."))
+    parser.add_argument(
+        "--policy-path",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "policy" / "central-policy.yml",
+    )
+    parser.add_argument("--staged", action="store_true", help="Check git-staged files")
+    parser.add_argument("--task-mode", default=os.environ.get("SDLC_TASK_MODE", "feature"))
+    parser.add_argument("--lock-tests", action="store_true")
+    args = parser.parse_args()
+
+    if args.staged:
+        ok, events = check_staged_git_files(
+            args.repo_root.resolve(),
+            args.policy_path.resolve(),
+            task_mode=args.task_mode,
+            allow_test_edits=not args.lock_tests,
+        )
+        for ev in events:
+            if ev["decision"] != "ALLOW":
+                print(f"[{ev['hook']}] BLOCK {ev['path']}: {ev['reason']}", file=sys.stderr)
+        if ok:
+            print(f"Build hooks passed ({len(events)} checks).")
+        return 0 if ok else 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

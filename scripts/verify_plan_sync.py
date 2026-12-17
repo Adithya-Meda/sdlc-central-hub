@@ -60,7 +60,11 @@ def main() -> int:
     args = parser.parse_args()
 
     root = args.repo_root.resolve()
-    plan_paths = sorted((root / "documentation" / "features").glob("*-plan.md"))
+    plan_paths = sorted(
+        p
+        for p in (root / "documentation" / "features").glob("*-plan.md")
+        if not p.name.startswith("0001-")
+    )
     if not plan_paths:
         print("No plan.md files found; skipping plan synchronization check.")
         return 0

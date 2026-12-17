@@ -12,6 +12,12 @@ on:
       message:
         type: string
         required: true
+      channel_id:
+        type: string
+        default: ""
+      thread_ts:
+        type: string
+        default: ""
       platform_repo:
         type: string
         default: Adithya-Meda/sdlc-central-hub
@@ -25,9 +31,10 @@ on:
         required: false
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
   issues: write
-  actions: read
+  actions: write
 
 jobs:
   chatops-triage:
@@ -54,14 +61,42 @@ jobs:
       - name: Evaluate ChatOps incident request and gate rollback confirmation
         id: chatops
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN || '' }}
           REQUESTER: ${{ inputs.requester }}
           ASSOCIATION: ${{ inputs.association }}
           MESSAGE: ${{ inputs.message }}
+          CHANNEL_ID: ${{ inputs.channel_id }}
+          THREAD_TS: ${{ inputs.thread_ts }}
         run: |
           PYTHONPATH="platform/scripts:platform/rollout" python platform/scripts/chatops_responder.py \
             --repo-root app \
             --requester "$REQUESTER" \
             --association "$ASSOCIATION" \
             --message "$MESSAGE" \
+            --channel-id "$CHANNEL_ID" \
+            --thread-ts "$THREAD_TS" \
+            --dispatch-rollback \
             --write-lesson-on-rollback > chatops-result.json
           cat chatops-result.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open PR for generated post-mortem lesson and regression eval
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd app
+          if [ -n "$(git status --porcelain)" ]; then
+            TS=$(date -u +%Y%m%d-%H%M%S)
+            BR="postmortem/chatops-${TS}"
+            git checkout -B "$BR"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add lessons/ evals/
+            if ! git diff --cached --quiet; then
+              git commit -m "docs(postmortem): record ChatOps rollback lesson and regression eval"
+              git push -u origin "$BR" || true
+              gh pr create --repo "${{ github.repository }}" --head "$BR" --base "${{ github.ref_name }}" \
+                --title "docs(postmortem): ChatOps rollback lesson (${TS})" \
+                --body "Automated post-mortem lesson and regression eval generated from authorized ChatOps rollback." || true
+            fi
+          fi

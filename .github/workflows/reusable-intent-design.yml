@@ -1,0 +1,138 @@
+name: Reusable Stage 1-to-2 Intent-to-Design Automation
+
+on:
+  workflow_call:
+    inputs:
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+    secrets:
+      GH_MODELS_TOKEN:
+        required: false
+      COPILOT_GITHUB_TOKEN:
+        required: false
+      PLATFORM_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  models: read
+
+jobs:
+  intent-to-design:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: 2
+
+      - name: Checkout central platform repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --quiet pyyaml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: npm install -g @github/copilot
+
+      - name: Detect changed intent/*.md and generate spec.md + plan.md PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
+          BASE_BRANCH: ${{ github.ref_name }}
+        run: |
+          INTENT_FILES=$(git -C app diff --name-only HEAD~1..HEAD -- 'intent/*.md' | grep -v '\.gitkeep$' || true)
+          if [ -z "$INTENT_FILES" ]; then
+            echo "No intent/*.md updates detected."
+            exit 0
+          fi
+
+          for INTENT_PATH in $INTENT_FILES; do
+            [ -f "app/$INTENT_PATH" ] || continue
+            SLUG=$(basename "$INTENT_PATH" .md)
+            SLUG=${SLUG%-intent}
+            ISSUE_NUM="0"
+            if echo "$SLUG" | grep -qE '^issue-[0-9]+$'; then
+              ISSUE_NUM="${SLUG#issue-}"
+            fi
+            INTENT_BODY=$(cat "app/$INTENT_PATH")
+            SPEC_BRANCH="design/${SLUG}"
+
+            git -C app checkout -B "$SPEC_BRANCH"
+
+            ISSUE_TITLE="Design from ${INTENT_PATH}" \
+            ISSUE_BODY="$INTENT_BODY" \
+            python platform/scripts/agent_slash_runner.py \
+              --repo-root app \
+              --platform-root platform \
+              --command "/design" \
+              --issue-number "$ISSUE_NUM" \
+              --persist-stage-artifact
+
+            if [ -f "app/documentation/features/issue-${ISSUE_NUM}-spec.md" ] && [ "$ISSUE_NUM" = "0" ]; then
+              mv "app/documentation/features/issue-0-spec.md" "app/documentation/features/${SLUG}-spec.md"
+            fi
+
+            SPEC_FILE="app/documentation/features/${SLUG}-spec.md"
+            if [ "$ISSUE_NUM" != "0" ]; then
+              SPEC_FILE="app/documentation/features/issue-${ISSUE_NUM}-spec.md"
+            fi
+
+            # Generate initial plan.md draft alongside spec.md for engineering review
+            PLAN_FILE="app/documentation/features/${SLUG}-plan.md"
+            if [ "$ISSUE_NUM" != "0" ]; then
+              PLAN_FILE="app/documentation/features/issue-${ISSUE_NUM}-plan.md"
+            fi
+            if [ -f "$SPEC_FILE" ] && [ ! -f "$PLAN_FILE" ]; then
+              python - "$SPEC_FILE" "$PLAN_FILE" "$INTENT_PATH" <<'PY'
+          import pathlib, re, sys
+          spec_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          plan_path = pathlib.Path(sys.argv[2])
+          intent_rel = sys.argv[3]
+          files = sorted({m.group(1).strip().lstrip("./") for m in re.finditer(r"`([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]+)`", spec_text) if "/" in m.group(1)})
+          lines = "\n".join(f"- `{f}`" for f in files) if files else "- *(Review spec and fill impacted files before /implement)*"
+          plan_path.write_text(
+              f"# Plan (from {intent_rel})\n\n## Files that change\n{lines}\n\n## Proof\nUnit tests, deterministic hooks, and PR review pass.\n",
+              encoding="utf-8",
+          )
+          PY
+            fi
+
+            cd app
+            if [ -n "$(git status --porcelain)" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add "documentation/features/"
+              if ! git diff --cached --quiet; then
+                git commit -m "docs(design): generate spec and plan from ${INTENT_PATH}"
+                git push -u origin "$SPEC_BRANCH" --force
+                if [ -z "$(gh pr list --repo "${{ github.repository }}" --head "$SPEC_BRANCH" --state open --json number --jq '.[0].number')" ]; then
+                  gh pr create --repo "${{ github.repository }}" --head "$SPEC_BRANCH" --base "$BASE_BRANCH" \
+                    --title "docs(design): spec & plan for ${SLUG}" \
+                    --body "Automated Stage 2 design spec + review audit generated from \`${INTENT_PATH}\`. Product owner & tech lead review required before \`/implement\`."
+                fi
+              fi
+            fi
+            cd ..
+          done

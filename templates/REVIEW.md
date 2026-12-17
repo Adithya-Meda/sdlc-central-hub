@@ -17,3 +17,6 @@ Run three structured passes on every pull request and tag each finding by pass:
 ## Do Not Report
 - Lockfiles, vendor directories, or checks already deterministically enforced and failing in CI linters/Trivy/Gitleaks.
 - Do not self-approve or merge PRs; human `CODEOWNERS` approval remains mandatory.
+
+## Monthly Review Tuning
+- Tech leads review finding ratings monthly, tighten noisy rules, adjust the `Nit` cap if needed, and move repeated findings into `.github/copilot-instructions.md` or deterministic CI checks.

@@ -10,13 +10,18 @@ on:
         type: string
         default: main
     secrets:
+      PROMETHEUS_URL:
+        required: false
+      PROMETHEUS_BEARER_TOKEN:
+        required: false
       PLATFORM_TOKEN:
         required: false
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
   issues: write
-  actions: read
+  actions: write
 
 jobs:
   control-band-monitor:
@@ -45,6 +50,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROMETHEUS_URL: ${{ secrets.PROMETHEUS_URL || '' }}
+          PROMETHEUS_BEARER_TOKEN: ${{ secrets.PROMETHEUS_BEARER_TOKEN || '' }}
         run: |
           BANDS_CFG="platform/policy/bands.yaml"
           if [ -f app/.github/bands.yaml ]; then
@@ -55,20 +62,53 @@ jobs:
             --repo "${{ github.repository }}" \
             --output band-report.json
           TIER=$(python -c "import json; print(json.load(open('band-report.json'))['highest_tier'])")
+          FIVE_XX=$(python -c "import json; m=json.load(open('band-report.json')).get('metrics',{}); print((m.get('post_deploy_5xx_rate') or {}).get('tier','normal'))")
           echo "highest_tier=$TIER" >> "$GITHUB_OUTPUT"
+          echo "five_xx_tier=$FIVE_XX" >> "$GITHUB_OUTPUT"
 
-      - name: Open Stage 1 intent issue on 3sigma breach
+      - name: Open Stage 1 intent issue, intent.md PR, and rollback on 3sigma breach
         if: steps.bands.outputs.highest_tier == '3sigma'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FIVE_XX_TIER: ${{ steps.bands.outputs.five_xx_tier }}
         run: |
-          EXISTING=$(gh issue list --repo "${{ github.repository }}" --label "control-band-breach" --state open --json number --jq '.[0].number')
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --label "bugfix" --state open --json title --jq '.[] | select(.title | contains("3sigma telemetry control-band breach")) | .title' | head -n1)
           if [ -z "$EXISTING" ]; then
             BODY=$(printf "## Problem\nAutomated Stage 6 control-band monitor detected a 3sigma breach.\n\n\`\`\`json\n%s\n\`\`\`\n\n## Proposed outcome\nDiagnose root cause, prepare a verified fix or rollback, and record lessons + regression eval.\n\n## Constraints\nEnforce policy/central-policy.yml and human PR approval." "$(cat band-report.json)")
             gh issue create --repo "${{ github.repository }}" \
               --title "chore(intent): 3sigma telemetry control-band breach detected" \
               --label "bugfix" \
               --body "$BODY" || true
+          fi
+          TS=$(date -u +%Y%m%d-%H%M%S)
+          BR="closed-loop/breach-${TS}"
+          cd app
+          git checkout -B "$BR"
+          mkdir -p intent
+          python - "../band-report.json" "intent/breach-${TS}.md" <<'PY'
+          import json, pathlib, sys
+          report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          pathlib.Path(sys.argv[2]).write_text(
+              "# Intent: Stage 6 3sigma Control-Band Breach\n\n"
+              "## Problem\nDeterministic control-band monitor detected a 3sigma anomaly:\n\n"
+              f"```json\n{json.dumps(report, indent=2)}\n```\n\n"
+              "## Proposed outcome\nDiagnose anomaly, verify rollback/remediation, and add a regression eval.\n\n"
+              "## Constraints\nEnforce policy/central-policy.yml and human PR approval.\n",
+              encoding="utf-8",
+          )
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "intent/breach-${TS}.md"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(intent): capture 3sigma breach ${TS}"
+            git push -u origin "$BR" || true
+            gh pr create --repo "${{ github.repository }}" --head "$BR" --base "${{ github.ref_name }}" \
+              --title "chore(intent): 3sigma control-band breach (${TS})" \
+              --body "Automated Stage 6 closed-loop intent artifact from control-band monitor." || true
+          fi
+          if [ "$FIVE_XX_TIER" = "3sigma" ]; then
+            gh workflow run sdlc-ci-cd.yml --repo "${{ github.repository }}" -f rehearse_staging_rollback=true || true
           fi
 
       - name: Publish OTel SDLC summary
