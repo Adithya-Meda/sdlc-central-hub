@@ -213,24 +213,6 @@ jobs:
             ISSUE_BODY=$(gh issue view "$ISSUE_NUMBER" --repo "${{ github.repository }}" --json body --jq '.body' || echo "")
             export ISSUE_TITLE ISSUE_BODY
           fi
-          if [ -n "$ISSUE_NUMBER" ]; then
-            ISSUE_COMMENTS_CONTEXT=$(gh api "repos/${{ github.repository }}/issues/${ISSUE_NUMBER}/comments?per_page=15" 2>/dev/null | python -c '
-import json, sys
-try:
-    items = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-if isinstance(items, list):
-    parts = []
-    for c in items[-8:]:
-        author = (c.get("user") or {}).get("login", "unknown")
-        body = (c.get("body") or "").strip()
-        if body:
-            parts.append(f"[{author}]:\n{body[:3000]}")
-    print("\n\n---\n\n".join(parts)[-14000:])
-' || echo "")
-            export ISSUE_COMMENTS_CONTEXT
-          fi
           python platform/scripts/agent_slash_runner.py \
             --repo-root app \
             --platform-root platform

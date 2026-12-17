@@ -80,6 +80,39 @@ def format_comment_markdown(
     return "\n\n".join(sections).strip() or f"Completed `{cmd}` with no repository changes."
 
 
+def fetch_issue_comments(repo: str, issue_number: str, token: str, limit: int = 8) -> str:
+    """Fetch recent issue/PR comments via GitHub REST API for slash-command continuity."""
+    if not repo or not issue_number or not token:
+        return ""
+    api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    url = f"{api_url}/repos/{repo}/issues/{issue_number}/comments?per_page=20"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "sdlc-agentic-platform",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            items = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, OSError):
+        return ""
+    if not isinstance(items, list):
+        return ""
+    parts: list[str] = []
+    for item in items[-limit:]:
+        if not isinstance(item, dict):
+            continue
+        author = ((item.get("user") or {}).get("login") or "unknown").strip()
+        body = (item.get("body") or "").strip()
+        if body:
+            parts.append(f"[{author}]:\n{body[:3000]}")
+    return "\n\n---\n\n".join(parts)[-14000:]
+
+
 def parse_command(raw_body: str) -> tuple[str, str]:
     """Extract leading slash command and remaining argument text."""
     line = (raw_body or "").strip().splitlines()[0] if raw_body and raw_body.strip() else ""
@@ -365,6 +398,12 @@ def main() -> int:
     gate_actor = os.environ.get("GATE_ACTOR", "").strip()
     gate_assoc = os.environ.get("GATE_ASSOCIATION", "").strip()
     comments_ctx = os.environ.get("ISSUE_COMMENTS_CONTEXT", "").strip()
+    if not comments_ctx and not args.dry_run:
+        comments_ctx = fetch_issue_comments(
+            os.environ.get("GITHUB_REPOSITORY", "").strip(),
+            str(args.issue_number).strip(),
+            os.environ.get("GITHUB_TOKEN", "").strip(),
+        )
     gate_line = (
         f"Verified Human Gate Enforcer Actor: {gate_actor} ({gate_assoc or 'verified'})\n"
         if gate_actor
