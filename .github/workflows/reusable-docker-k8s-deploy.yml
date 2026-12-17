@@ -255,13 +255,18 @@ jobs:
       - name: Enforce Dual-Mode Production Approval Gate
         env:
           APPROVE_PROD: ${{ inputs.approve_production }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
           GATE_ACTOR: ${{ github.actor }}
         run: |
-          if [ "$APPROVE_PROD" != "true" ]; then
-            echo "::notice::Waiting for production manual approval (approve_production=true or Environment Required Reviewers)."
+          if [ "$IS_PRIVATE" = "true" ] && [ "$APPROVE_PROD" != "true" ]; then
+            echo "::notice::Private repo Dual-Mode Gate: re-run via workflow_dispatch with approve_production=true."
             exit 1
           fi
-          python3 platform/scripts/gate_enforcer.py --actor "$GATE_ACTOR" --association OWNER --strict-codeowners
+          if [ "$APPROVE_PROD" = "true" ]; then
+            python3 platform/scripts/gate_enforcer.py --actor "$GATE_ACTOR" --association OWNER --strict-codeowners
+          else
+            echo "Public repo: delegating manual production approval to GitHub Environment Required Reviewers."
+          fi
 
   deploy-production:
     needs: [package-and-validate, production-gate]
