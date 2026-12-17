@@ -113,8 +113,15 @@ jobs:
                           check=True,
                       )
                   remote_tag = f"{ecr_registry}/{repo_name}:{sha_tag}"
-                  subprocess.run(["docker", "tag", local_tag, remote_tag], check=True)
-                  subprocess.run(["docker", "push", remote_tag], check=True)
+                  exists = subprocess.run(
+                      ["aws", "ecr", "describe-images", "--repository-name", repo_name, "--image-ids", f"imageTag={sha_tag}", "--region", aws_region],
+                      capture_output=True,
+                  )
+                  if exists.returncode == 0:
+                      print(f"Immutable image {remote_tag} already exists in ECR; skipping duplicate push.")
+                  else:
+                      subprocess.run(["docker", "tag", local_tag, remote_tag], check=True)
+                      subprocess.run(["docker", "push", remote_tag], check=True)
           PY
 
       - name: Lint and render Helm chart when Kubernetes runtime is configured
