@@ -318,14 +318,27 @@ def main() -> int:
         role,
         resolved,
     )
+    gate_actor = os.environ.get("GATE_ACTOR", "").strip()
+    gate_assoc = os.environ.get("GATE_ASSOCIATION", "").strip()
+    gate_line = (
+        f"Verified Human Gate Enforcer Actor: {gate_actor} ({gate_assoc or 'verified'})\n"
+        if gate_actor
+        else ""
+    )
     user_prompt = (
         f"Command: {cmd} {extra_args}\n"
-        f"Issue #{args.issue_number}: {args.issue_title}\n"
+        f"Issue/PR #{args.issue_number}: {args.issue_title}\n"
         f"Resolved Target Branch: {branch_spec['branch']} -> {branch_spec['target_base']}\n"
-        f"Instruction Priority Source: {instruction_source}\n\n"
+        f"Instruction Priority Source: {instruction_source}\n"
+        f"{gate_line}\n"
         f"Context:\n{args.issue_body}\n\n"
-        "Output any file changes as fenced blocks formatted strictly as:\n"
-        "```file:relative/path/to/file\n<contents>\n```"
+        "IMPORTANT RUNTIME POLICY: File write/edit and shell tools are intentionally disabled "
+        "in this runner so central safety guardrails can validate every file before committing. "
+        "You MAY read repository files to verify exact paths, symbols, and conventions, "
+        "but DO NOT attempt to call write, edit, create, or shell tools. "
+        "For EVERY file you create or modify, emit the COMPLETE updated file content directly "
+        "in your response inside fenced blocks formatted strictly as:\n"
+        "```file:relative/path/to/file\n<complete file contents>\n```"
     )
 
     if args.dry_run:
