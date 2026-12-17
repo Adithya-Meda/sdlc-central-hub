@@ -20,6 +20,12 @@ on:
         default: "feature"
         type: string
 
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  models: read
+
 jobs:
   issueops:
     uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-issueops.yml@main
