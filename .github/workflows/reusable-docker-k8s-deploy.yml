@@ -49,7 +49,6 @@ jobs:
         id: aws-check
         env:
           AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
-          PROVIDER: ${{ fromJSON(inputs.config_json).deployment.provider || '' }}
         run: |
           if [ -n "$AWS_ROLE_ARN" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
@@ -97,7 +96,6 @@ jobs:
               subprocess.run(["docker", "build", "-t", local_tag, "-f", df, svc["path"]], check=True)
 
               if aws_enabled and ecr_registry and os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
-                  # Ensure ECR repo exists with immutable tags & AES256 encryption
                   desc = subprocess.run(
                       ["aws", "ecr", "describe-repositories", "--repository-names", repo_name, "--region", aws_region],
                       capture_output=True,
@@ -129,6 +127,15 @@ jobs:
             helm template preview "$CHART_PATH" > /dev/null
           fi
 
+      - name: Validate ECS task definition template when ecs_fargate runtime is configured
+        if: fromJSON(inputs.config_json).deployment.runtime == 'ecs_fargate'
+        env:
+          TD_TPL: ${{ fromJSON(inputs.config_json).deployment.ecs_task_definition_template || 'deploy/ecs/task-definition.tpl.json' }}
+        run: |
+          if [ -f "$TD_TPL" ]; then
+            python3 -c "import json, pathlib; json.loads(pathlib.Path('$TD_TPL').read_text(encoding='utf-8')); print('ECS task template valid:', '$TD_TPL')"
+          fi
+
   deploy-staging:
     needs: package-and-validate
     if: fromJSON(inputs.config_json).deployment.runtime != 'none' && contains(fromJSON(inputs.allowed_deploy_envs_json), 'staging')
@@ -137,18 +144,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check deployment target credentials (EKS OIDC vs Kubeconfig)
+      - name: Check deployment target credentials
         id: target-check
         env:
           AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          RUNTIME: ${{ fromJSON(inputs.config_json).deployment.runtime }}
           EKS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.eks_cluster_name || '' }}
+          ECS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.ecs_cluster_name || '' }}
         run: |
-          echo "use_eks=$([ -n "$AWS_ROLE_ARN" ] && [ -n "$EKS_CLUSTER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "use_ecs=$([ "$RUNTIME" = "ecs_fargate" ] && [ -n "$AWS_ROLE_ARN" ] && [ -n "$ECS_CLUSTER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "use_eks=$([ "$RUNTIME" != "ecs_fargate" ] && [ -n "$AWS_ROLE_ARN" ] && [ -n "$EKS_CLUSTER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "use_kubeconfig=$([ -n "$KUBECONFIG_B64" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      - name: Configure AWS credentials for EKS Staging
-        if: steps.target-check.outputs.use_eks == 'true'
+      - name: Configure AWS credentials for Staging
+        if: steps.target-check.outputs.use_ecs == 'true' || steps.target-check.outputs.use_eks == 'true'
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
@@ -159,21 +169,53 @@ jobs:
           RUNTIME: ${{ fromJSON(inputs.config_json).deployment.runtime }}
           CHART_PATH: ${{ fromJSON(inputs.config_json).deployment.chart_path || 'deploy/helm' }}
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          USE_ECS: ${{ steps.target-check.outputs.use_ecs }}
           USE_EKS: ${{ steps.target-check.outputs.use_eks }}
           USE_KUBECONFIG: ${{ steps.target-check.outputs.use_kubeconfig }}
           AWS_REGION: ${{ fromJSON(inputs.config_json).deployment.aws_region || 'us-east-1' }}
           EKS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.eks_cluster_name || '' }}
+          ECS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.ecs_cluster_name || '' }}
+          ECS_SERVICE: ${{ fromJSON(inputs.config_json).deployment.ecs_staging_service || 'ekofuse-staging' }}
+          TD_TPL: ${{ fromJSON(inputs.config_json).deployment.ecs_task_definition_template || 'deploy/ecs/task-definition.tpl.json' }}
           ECR_REGISTRY: ${{ needs.package-and-validate.outputs.ecr_registry || fromJSON(inputs.config_json).deployment.registry || '' }}
           ECR_PREFIX: ${{ fromJSON(inputs.config_json).deployment.ecr_prefix || '' }}
         run: |
           echo "Target runtime: $RUNTIME (staging)"
+          if [ "$USE_ECS" = "true" ]; then
+            EXEC_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.executionRoleArn' --output text)
+            TASK_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.taskRoleArn' --output text)
+            python3 - <<'PY'
+          import os, pathlib
+          tpl = pathlib.Path(os.environ["TD_TPL"]).read_text(encoding="utf-8")
+          rendered = (
+              tpl.replace("__FAMILY__", os.environ["ECS_SERVICE"])
+                 .replace("__EXECUTION_ROLE_ARN__", os.environ["EXEC_ARN"])
+                 .replace("__TASK_ROLE_ARN__", os.environ["TASK_ARN"])
+                 .replace("__ECR_REGISTRY__", os.environ["ECR_REGISTRY"])
+                 .replace("__IMAGE_TAG__", os.environ["GITHUB_SHA"])
+                 .replace("__AWS_REGION__", os.environ["AWS_REGION"])
+                 .replace("__ENV__", "staging")
+          )
+          pathlib.Path("task-def-rendered.json").write_text(rendered, encoding="utf-8")
+          PY
+            TD_ARN=$(aws ecs register-task-definition --cli-input-json file://task-def-rendered.json --region "$AWS_REGION" --query 'taskDefinition.taskDefinitionArn' --output text)
+            aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$TD_ARN" --desired-count 1 --force-new-deployment --region "$AWS_REGION" > /dev/null
+            aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --region "$AWS_REGION"
+            TASK_ID=$(aws ecs list-tasks --cluster "$ECS_CLUSTER" --service-name "$ECS_SERVICE" --desired-status RUNNING --region "$AWS_REGION" --query 'taskArns[0]' --output text)
+            ENI_ID=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ID" --region "$AWS_REGION" --query 'tasks[0].attachments[0].details[?name==`networkInterfaceId`].value' --output text)
+            PUB_IP=$(aws ec2 describe-network-interfaces --network-interface-ids "$ENI_ID" --region "$AWS_REGION" --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
+            echo "Staging URL: http://${PUB_IP}:8080"
+            curl -fsS --retry 6 --retry-delay 5 "http://${PUB_IP}:8080/healthz"
+            exit 0
+          fi
+
           if [ "$USE_EKS" = "true" ]; then
             aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER"
           elif [ "$USE_KUBECONFIG" = "true" ]; then
             mkdir -p ~/.kube
             echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
           else
-            echo "Staging dry-run validated (set AWS_ROLE_ARN + deployment.eks_cluster_name or KUBECONFIG_B64 for live EKS push)."
+            echo "Staging dry-run validated (configure AWS_ROLE_ARN + cluster for live deploy)."
             exit 0
           fi
 
@@ -187,7 +229,6 @@ jobs:
             ${REGISTRY_FULL:+--set image.registry="$REGISTRY_FULL"} \
             --set image.tag="${GITHUB_SHA}" \
             --atomic --wait --timeout 5m
-
           for deploy in $(kubectl get deployments -n staging -o name); do
             kubectl rollout status "$deploy" -n staging --timeout=120s
           done
@@ -223,18 +264,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check deployment target credentials (EKS OIDC vs Kubeconfig)
+      - name: Check deployment target credentials
         id: target-check
         env:
           AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          RUNTIME: ${{ fromJSON(inputs.config_json).deployment.runtime }}
           EKS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.eks_cluster_name || '' }}
+          ECS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.ecs_cluster_name || '' }}
         run: |
-          echo "use_eks=$([ -n "$AWS_ROLE_ARN" ] && [ -n "$EKS_CLUSTER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "use_ecs=$([ "$RUNTIME" = "ecs_fargate" ] && [ -n "$AWS_ROLE_ARN" ] && [ -n "$ECS_CLUSTER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "use_eks=$([ "$RUNTIME" != "ecs_fargate" ] && [ -n "$AWS_ROLE_ARN" ] && [ -n "$EKS_CLUSTER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "use_kubeconfig=$([ -n "$KUBECONFIG_B64" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      - name: Configure AWS credentials for EKS Production
-        if: steps.target-check.outputs.use_eks == 'true'
+      - name: Configure AWS credentials for Production
+        if: steps.target-check.outputs.use_ecs == 'true' || steps.target-check.outputs.use_eks == 'true'
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
@@ -245,21 +289,53 @@ jobs:
           RUNTIME: ${{ fromJSON(inputs.config_json).deployment.runtime }}
           CHART_PATH: ${{ fromJSON(inputs.config_json).deployment.chart_path || 'deploy/helm' }}
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          USE_ECS: ${{ steps.target-check.outputs.use_ecs }}
           USE_EKS: ${{ steps.target-check.outputs.use_eks }}
           USE_KUBECONFIG: ${{ steps.target-check.outputs.use_kubeconfig }}
           AWS_REGION: ${{ fromJSON(inputs.config_json).deployment.aws_region || 'us-east-1' }}
           EKS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.eks_cluster_name || '' }}
+          ECS_CLUSTER: ${{ fromJSON(inputs.config_json).deployment.ecs_cluster_name || '' }}
+          ECS_SERVICE: ${{ fromJSON(inputs.config_json).deployment.ecs_production_service || 'ekofuse-production' }}
+          TD_TPL: ${{ fromJSON(inputs.config_json).deployment.ecs_task_definition_template || 'deploy/ecs/task-definition.tpl.json' }}
           ECR_REGISTRY: ${{ needs.package-and-validate.outputs.ecr_registry || fromJSON(inputs.config_json).deployment.registry || '' }}
           ECR_PREFIX: ${{ fromJSON(inputs.config_json).deployment.ecr_prefix || '' }}
         run: |
           echo "Target runtime: $RUNTIME (production)"
+          if [ "$USE_ECS" = "true" ]; then
+            EXEC_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.executionRoleArn' --output text)
+            TASK_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.taskRoleArn' --output text)
+            python3 - <<'PY'
+          import os, pathlib
+          tpl = pathlib.Path(os.environ["TD_TPL"]).read_text(encoding="utf-8")
+          rendered = (
+              tpl.replace("__FAMILY__", os.environ["ECS_SERVICE"])
+                 .replace("__EXECUTION_ROLE_ARN__", os.environ["EXEC_ARN"])
+                 .replace("__TASK_ROLE_ARN__", os.environ["TASK_ARN"])
+                 .replace("__ECR_REGISTRY__", os.environ["ECR_REGISTRY"])
+                 .replace("__IMAGE_TAG__", os.environ["GITHUB_SHA"])
+                 .replace("__AWS_REGION__", os.environ["AWS_REGION"])
+                 .replace("__ENV__", "production")
+          )
+          pathlib.Path("task-def-rendered.json").write_text(rendered, encoding="utf-8")
+          PY
+            TD_ARN=$(aws ecs register-task-definition --cli-input-json file://task-def-rendered.json --region "$AWS_REGION" --query 'taskDefinition.taskDefinitionArn' --output text)
+            aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$TD_ARN" --desired-count 1 --force-new-deployment --region "$AWS_REGION" > /dev/null
+            aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --region "$AWS_REGION"
+            TASK_ID=$(aws ecs list-tasks --cluster "$ECS_CLUSTER" --service-name "$ECS_SERVICE" --desired-status RUNNING --region "$AWS_REGION" --query 'taskArns[0]' --output text)
+            ENI_ID=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ID" --region "$AWS_REGION" --query 'tasks[0].attachments[0].details[?name==`networkInterfaceId`].value' --output text)
+            PUB_IP=$(aws ec2 describe-network-interfaces --network-interface-ids "$ENI_ID" --region "$AWS_REGION" --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
+            echo "Production URL: http://${PUB_IP}:8080"
+            curl -fsS --retry 6 --retry-delay 5 "http://${PUB_IP}:8080/healthz"
+            exit 0
+          fi
+
           if [ "$USE_EKS" = "true" ]; then
             aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER"
           elif [ "$USE_KUBECONFIG" = "true" ]; then
             mkdir -p ~/.kube
             echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
           else
-            echo "Production dry-run validated (set AWS_ROLE_ARN + deployment.eks_cluster_name or KUBECONFIG_B64 for live EKS push)."
+            echo "Production dry-run validated (configure AWS_ROLE_ARN + cluster for live deploy)."
             exit 0
           fi
 
@@ -273,7 +349,6 @@ jobs:
             ${REGISTRY_FULL:+--set image.registry="$REGISTRY_FULL"} \
             --set image.tag="${GITHUB_SHA}" \
             --atomic --wait --timeout 5m
-
           for deploy in $(kubectl get deployments -n production -o name); do
             kubectl rollout status "$deploy" -n production --timeout=120s
           done
