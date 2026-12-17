@@ -49,7 +49,6 @@ jobs:
     uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-security.yml@main
     with:
       config_json: ${{ needs.ci.outputs.config_json }}
-      allowed_deploy_envs_json: ${{ needs.ci.outputs.allowed_deploy_envs_json }}
       platform_repo: ${{ inputs.platform_repo }}
       platform_ref: ${{ inputs.platform_ref }}
     secrets:
