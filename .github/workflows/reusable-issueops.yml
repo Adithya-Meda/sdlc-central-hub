@@ -55,9 +55,21 @@ jobs:
       startsWith(github.event.comment.body, '/resume-ai')
     runs-on: ubuntu-latest
     steps:
+      - name: Check optional GitHub App credentials
+        id: check_app
+        env:
+          APP_ID_VAL: ${{ secrets.APP_ID || vars.APP_ID }}
+          APP_KEY_VAL: ${{ secrets.APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID_VAL" ] && [ -n "$APP_KEY_VAL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint optional GitHub App token
         id: app_token
-        if: (secrets.APP_ID != '' || vars.APP_ID != '') && secrets.APP_PRIVATE_KEY != ''
+        if: steps.check_app.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ secrets.APP_ID || vars.APP_ID }}
