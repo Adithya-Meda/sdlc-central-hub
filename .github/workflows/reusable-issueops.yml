@@ -1,0 +1,210 @@
+name: Reusable SDLC IssueOps
+
+on:
+  workflow_call:
+    inputs:
+      command:
+        type: string
+        default: ""
+      issue_number:
+        type: string
+        default: ""
+      work_type:
+        type: string
+        default: "feature"
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+    secrets:
+      GH_MODELS_TOKEN:
+        required: false
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+      PLATFORM_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  models: read
+
+jobs:
+  dispatch-command:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.comment.body, '/research') ||
+      startsWith(github.event.comment.body, '/design') ||
+      startsWith(github.event.comment.body, '/approve') ||
+      startsWith(github.event.comment.body, '/implement') ||
+      startsWith(github.event.comment.body, '/test') ||
+      startsWith(github.event.comment.body, '/docs') ||
+      startsWith(github.event.comment.body, '/fix-comments') ||
+      startsWith(github.event.comment.body, '/heal') ||
+      startsWith(github.event.comment.body, '/promote') ||
+      startsWith(github.event.comment.body, '/pause-ai') ||
+      startsWith(github.event.comment.body, '/resume-ai')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: 0
+
+      - name: Checkout central platform repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+
+      - name: Verify human authorization and Dual-Mode Gate
+        env:
+          GATE_ACTOR: ${{ github.event.comment.user.login || github.actor }}
+          GATE_ASSOCIATION: ${{ github.event.comment.author_association || 'OWNER' }}
+        run: |
+          python platform/scripts/gate_enforcer.py \
+            --actor "$GATE_ACTOR" \
+            --association "$GATE_ASSOCIATION" \
+            --codeowners app/.github/CODEOWNERS
+
+      - name: Handle /pause-ai or /resume-ai kill switch
+        id: killswitch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RAW_CMD: ${{ github.event.comment.body || inputs.command }}
+          ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
+        run: |
+          CMD=$(echo "$RAW_CMD" | head -n1 | awk '{print $1}')
+          if [ "$CMD" = "/pause-ai" ]; then
+            gh issue edit "$ISSUE_NUM" --repo "${{ github.repository }}" --add-label "ai-paused"
+            echo "handled=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$CMD" = "/resume-ai" ]; then
+            gh issue edit "$ISSUE_NUM" --repo "${{ github.repository }}" --remove-label "ai-paused" || true
+            echo "handled=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "handled=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check kill-switch label and resolve branch or PR head
+        if: steps.killswitch.outputs.handled == 'false'
+        id: branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+          WORK_TYPE: ${{ inputs.work_type || 'feature' }}
+          ISSUE_TITLE: ${{ github.event.issue.title || 'task' }}
+          RAW_CMD: ${{ github.event.comment.body || inputs.command }}
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUM" --repo "${{ github.repository }}" --json labels --jq '[.labels[].name] | join(",")' || echo "")
+          if [[ ",$LABELS," == *",ai-paused,"* ]]; then
+            echo "::notice::Issue/PR #$ISSUE_NUM has ai-paused label. Halting autonomous execution."
+            exit 1
+          fi
+          git -C app fetch origin --prune
+          EXISTING_BRANCHES=$(git -C app for-each-ref --format='%(refname:short)' refs/remotes/origin | sed 's|^origin/||' | grep -v '^HEAD$')
+
+          if [ "$IS_PR" = "true" ]; then
+            TARGET_BRANCH=$(gh pr view "$ISSUE_NUM" --repo "${{ github.repository }}" --json headRefName --jq '.headRefName')
+            TARGET_BASE=$(gh pr view "$ISSUE_NUM" --repo "${{ github.repository }}" --json baseRefName --jq '.baseRefName')
+            git -C app checkout -B "$TARGET_BRANCH" "origin/${TARGET_BRANCH}"
+          else
+            RESOLVED=$(python platform/scripts/load_config.py \
+              --repo-root app \
+              --policy-path platform/policy/central-policy.yml \
+              --work-type "$WORK_TYPE" \
+              --issue-id "$ISSUE_NUM" \
+              --title "$ISSUE_TITLE" \
+              --existing-branches "$EXISTING_BRANCHES")
+            TARGET_BRANCH=$(echo "$RESOLVED" | python -c "import sys,json; print(json.load(sys.stdin)['resolved_branch']['branch'])")
+            TARGET_BASE=$(echo "$RESOLVED" | python -c "import sys,json; print(json.load(sys.stdin)['resolved_branch']['target_base'])")
+            if git -C app ls-remote --exit-code --heads origin "$TARGET_BRANCH" >/dev/null 2>&1; then
+              git -C app checkout -B "$TARGET_BRANCH" "origin/${TARGET_BRANCH}"
+            else
+              git -C app checkout -B "$TARGET_BRANCH" "origin/${TARGET_BASE}"
+            fi
+          fi
+          CMD=$(echo "$RAW_CMD" | head -n1 | awk '{print $1}')
+          echo "branch=$TARGET_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "base=$TARGET_BASE" >> "$GITHUB_OUTPUT"
+          echo "is_promote=$([ "$CMD" = "/promote" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Handle /promote upstream PR hop
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC_BRANCH: ${{ steps.branch.outputs.base }}
+        run: |
+          PROMO=$(python platform/scripts/load_config.py \
+            --repo-root app \
+            --policy-path platform/policy/central-policy.yml \
+            --branch "$SRC_BRANCH")
+          DST_BRANCH=$(echo "$PROMO" | python -c "import sys,json; p=json.load(sys.stdin).get('promotion_target') or {}; print(p.get('target_branch',''))")
+          if [ -z "$DST_BRANCH" ]; then
+            echo "::notice::No next promotion_chain hop configured after ${SRC_BRANCH}."
+            exit 0
+          fi
+          cd app
+          if [ -z "$(gh pr list --repo "${{ github.repository }}" --head "$SRC_BRANCH" --base "$DST_BRANCH" --state open --json number --jq '.[0].number')" ]; then
+            gh pr create --repo "${{ github.repository }}" --head "$SRC_BRANCH" --base "$DST_BRANCH" \
+              --title "chore(promote): promote ${SRC_BRANCH} to ${DST_BRANCH}" \
+              --body "Upstream promotion PR requested via /promote. Requires status checks and human CODEOWNERS approval."
+          fi
+
+      - name: Run layered Copilot slash agent
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COMMAND_BODY: ${{ github.event.comment.body || inputs.command }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+          ISSUE_TITLE: ${{ github.event.issue.title || 'task' }}
+          ISSUE_BODY: ${{ github.event.issue.body || '' }}
+          WORK_TYPE: ${{ inputs.work_type || 'feature' }}
+        run: |
+          python platform/scripts/agent_slash_runner.py \
+            --repo-root app \
+            --platform-root platform
+
+      - name: Commit changes and open PR respecting Branch Rulesets
+        if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.branch.outputs.branch }}
+          BASE: ${{ steps.branch.outputs.base }}
+          ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
+        run: |
+          cd app
+          if [ -n "$(git status --porcelain -- ':!.sdlc-agent-output.md')" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -B "$BRANCH"
+            git add -A -- ':!.sdlc-agent-output.md'
+            git commit -m "chore(sdlc): agent updates for #${ISSUE_NUM}"
+            git push -u origin "$BRANCH"
+            if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')" ]; then
+              gh pr create --head "$BRANCH" --base "$BASE" \
+                --title "chore(sdlc): resolve issue #${ISSUE_NUM}" \
+                --body "Automated PR generated under central policy and repo copilot-instructions.md. Human approval required to merge."
+            fi
+          fi
+          if [ -f .sdlc-agent-output.md ]; then
+            gh issue comment "$ISSUE_NUM" --body-file .sdlc-agent-output.md || true
+          fi

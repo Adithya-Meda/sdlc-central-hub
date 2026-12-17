@@ -1,0 +1,143 @@
+name: Reusable Docker, Kubernetes and Cloud Deploy
+
+on:
+  workflow_call:
+    inputs:
+      config_json:
+        required: true
+        type: string
+      allowed_deploy_envs_json:
+        required: false
+        default: '["staging","production"]'
+        type: string
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+      approve_production:
+        type: boolean
+        default: false
+    secrets:
+      AWS_ROLE_ARN:
+        required: false
+      KUBECONFIG_B64:
+        required: false
+      REGISTRY_USERNAME:
+        required: false
+      REGISTRY_PASSWORD:
+        required: false
+      PLATFORM_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+  packages: write
+
+jobs:
+  package-and-validate:
+    if: fromJSON(inputs.config_json).deployment.runtime != 'none'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Dockerfiles and build images
+        env:
+          CFG_JSON: ${{ inputs.config_json }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          cfg = json.loads(os.environ["CFG_JSON"])
+          services = cfg.get("build", {}).get("services", [])
+          for svc in services:
+              df = svc.get("dockerfile")
+              if df and os.path.isfile(df):
+                  tag = f"local/{svc['name']}:{os.environ['GITHUB_SHA'][:12]}"
+                  print(f"Building {tag} from {df}")
+                  subprocess.run(["docker", "build", "-t", tag, "-f", df, svc["path"]], check=True)
+          PY
+
+      - name: Lint and render Helm chart when Kubernetes runtime is configured
+        if: startsWith(fromJSON(inputs.config_json).deployment.runtime, 'kubernetes')
+        env:
+          CHART_PATH: ${{ fromJSON(inputs.config_json).deployment.chart_path || 'deploy/helm' }}
+        run: |
+          if [ -d "$CHART_PATH" ]; then
+            helm lint "$CHART_PATH"
+            helm template preview "$CHART_PATH" > /dev/null
+          fi
+
+  deploy-staging:
+    needs: package-and-validate
+    if: fromJSON(inputs.config_json).deployment.runtime != 'none' && contains(fromJSON(inputs.allowed_deploy_envs_json), 'staging')
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to Staging (${{ fromJSON(inputs.config_json).deployment.runtime }})
+        env:
+          RUNTIME: ${{ fromJSON(inputs.config_json).deployment.runtime }}
+          CHART_PATH: ${{ fromJSON(inputs.config_json).deployment.chart_path || 'deploy/helm' }}
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          echo "Target runtime: $RUNTIME (staging)"
+          if [ -n "$KUBECONFIG_B64" ] && [[ "$RUNTIME" == kubernetes* ]]; then
+            mkdir -p ~/.kube
+            echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
+            helm upgrade --install app-staging "$CHART_PATH" \
+              -f "$CHART_PATH/values-staging.yaml" \
+              --set image.tag="${GITHUB_SHA}" \
+              --atomic --wait --timeout 5m
+          else
+            echo "Staging dry-run validated (configure KUBECONFIG_B64 or cloud OIDC for live cluster push)."
+          fi
+
+  production-gate:
+    needs: deploy-staging
+    if: fromJSON(inputs.config_json).deployment.runtime != 'none' && contains(fromJSON(inputs.allowed_deploy_envs_json), 'production')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+      - name: Enforce Dual-Mode Production Approval Gate
+        env:
+          APPROVE_PROD: ${{ inputs.approve_production }}
+          GATE_ACTOR: ${{ github.actor }}
+        run: |
+          if [ "$APPROVE_PROD" != "true" ]; then
+            echo "::notice::Waiting for production manual approval (approve_production=true or Environment Required Reviewers)."
+            exit 1
+          fi
+          python3 platform/scripts/gate_enforcer.py --actor "$GATE_ACTOR" --association OWNER --strict-codeowners
+
+  deploy-production:
+    needs: production-gate
+    if: fromJSON(inputs.config_json).deployment.runtime != 'none'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to Production (${{ fromJSON(inputs.config_json).deployment.runtime }})
+        env:
+          RUNTIME: ${{ fromJSON(inputs.config_json).deployment.runtime }}
+          CHART_PATH: ${{ fromJSON(inputs.config_json).deployment.chart_path || 'deploy/helm' }}
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          echo "Target runtime: $RUNTIME (production)"
+          if [ -n "$KUBECONFIG_B64" ] && [[ "$RUNTIME" == kubernetes* ]]; then
+            mkdir -p ~/.kube
+            echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
+            helm upgrade --install app-prod "$CHART_PATH" \
+              -f "$CHART_PATH/values-production.yaml" \
+              --set image.tag="${GITHUB_SHA}" \
+              --atomic --wait --timeout 5m
+          else
+            echo "Production dry-run validated (configure KUBECONFIG_B64 or cloud OIDC for live cluster push)."
+          fi

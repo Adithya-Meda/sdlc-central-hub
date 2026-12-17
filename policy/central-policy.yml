@@ -1,0 +1,45 @@
+version: 1
+policy_name: enterprise-sdlc-guardrails
+
+# Non-overridable AI & Data Safety Rules
+ai:
+  allowed_engines:
+    - copilot
+  default_engine: copilot
+  require_copilot_instructions_layering: true
+  allow_external_llm_keys: false
+  expose_deploy_secrets_to_agents: false
+  no_hallucination: true
+  ask_questions_without_assumptions: true
+
+# Non-overridable Safe-Outputs & Anti-Erratic Ceilings
+guardrails:
+  threat_detection_mode: strict
+  max_heal_attempts_ceiling: 3
+  max_patch_files_ceiling: 25
+  allow_ruleset_bypass: false
+  require_signed_agent_commits: true
+  secret_scanning_action: escalate_only
+  kill_switch_label: ai-paused
+  protected_paths:
+    - ".github/workflows/"
+    - ".github/sdlc-config.yml"
+    - ".github/CODEOWNERS"
+    - "policy/"
+  blocked_destructive_patterns:
+    - "DROP TABLE"
+    - "DROP DATABASE"
+    - "TRUNCATE TABLE"
+    - "rm -rf /"
+  blocked_dockerfile_regexes:
+    - "(?im)^\\s*FROM\\s+[^\\s]+:latest(?:\\s|$)"
+    - "(?im)^\\s*USER\\s+(?:root|0)(?:\\s|:|$)"
+    - "(?im)^\\s*ADD\\s+https?://"
+    - "(?im)^\\s*RUN\\s+.*(?:curl|wget)[^\\n]*\\|\\s*(?:sh|bash)"
+    - "(?im)^\\s*(?:ENV|ARG)\\s+[A-Z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY|PRIVATE_KEY)\\s*="
+
+# Dual-Mode Gate Policy
+gates:
+  require_human_pr_approval: true
+  require_production_approval: true
+  disallow_self_approval: true

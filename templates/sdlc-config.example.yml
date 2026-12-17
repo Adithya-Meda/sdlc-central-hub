@@ -1,0 +1,88 @@
+# Single Source of Truth for Downstream Repositories
+# Copy to `.github/sdlc-config.yml` in any application repository and customize.
+version: 1
+autonomy_mode: assist            # observe_only | assist | autonomous
+ai_engine: copilot               # enforced by central-policy.yml
+
+runners:
+  default: ubuntu-latest         # or ["self-hosted", "linux", "enterprise"]
+
+branching:
+  strategy: github_flow          # github_flow | gitflow | trunk_based | custom
+  default_branch: auto           # auto-detects main/master/develop, or specify explicitly
+  commit_style: conventional     # conventional | jira_prefix | freeform
+  fallback_rule: feature
+  watched_branch_patterns:       # supports wildcards (*, **, ?) and !exclusions
+    - "**"
+    - "!wip/*"
+  # Optional multi-hop promotion chain (e.g., feature -> develop -> staging -> main)
+  promotion_chain:
+    - branch: "develop"
+      next_target: "staging"
+      auto_open_pr: true
+    - branch: "staging"
+      next_target: "auto"         # "auto" resolves to default_branch (main/master)
+      auto_open_pr: true
+  rules:
+    feature:
+      branch: "feature_v1.0.{next_patch}" # or "de/{id}-{slug}", "feature_v{next_seq}"
+      target_base: "develop"              # or "auto" for single-branch flow
+    bugfix:
+      branch: "efix/{id}-{slug}"
+      target_base: "develop"
+    hotfix:
+      branch: "hotfix/{id}-{slug}"
+      target_base: "auto"
+    release:
+      branch: "release/{id}"
+      target_base: "auto"
+
+build:
+  stack: node-microservices
+  services:
+    - name: analyze-api
+      path: services/analyze-api
+      dockerfile: services/analyze-api/Dockerfile
+      lint_cmd: "npm run lint --if-present"
+      test_cmd: "npm test"
+    - name: web-ui
+      path: services/web-ui
+      dockerfile: services/web-ui/Dockerfile
+
+security_and_quality:
+  # Leave managed_tools empty ([]) if your existing CI already runs SonarQube/Snyk/etc.
+  managed_tools:
+    - trivy
+    - hadolint
+    - gitleaks
+  # Existing CI workflow names to monitor for self-healing ("*" watches all workflows)
+  watch_workflows:
+    - "*"
+  fail_on_severity: HIGH
+
+ghas:
+  enabled: true
+  auto_triage_dependabot: true
+  auto_heal_dependabot_prs: true
+  auto_fix_code_scanning: true
+  secret_scanning_action: escalate_only
+
+guardrails:
+  max_heal_attempts: 2
+  require_plan_approval: true
+  kill_switch_label: ai-paused
+  protected_paths:
+    - "deploy/helm/templates/rbac*"
+
+deployment:
+  runtime: kubernetes_helm       # kubernetes_helm | kubernetes_argocd | ecs_fargate | app_runner | aws_sam | none
+  chart_path: deploy/helm/app
+  environments:
+    - name: staging
+      auto_deploy: true
+      manual_approval: false
+      branch_patterns: ["main", "master", "develop", "release/*"]
+    - name: production
+      auto_deploy: false
+      manual_approval: true
+      branch_patterns: ["main", "master", "release/*"]

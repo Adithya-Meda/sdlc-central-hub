@@ -1,0 +1,20 @@
+# Thin downstream caller workflow (~20 lines). Copy to `.github/workflows/sdlc-ci-cd.yml`.
+name: SDLC CI/CD
+
+on:
+  push:
+    branches: [main, master, develop, staging, "release/*", "hotfix/*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      approve_production:
+        description: "Set true to authorize production rollout (Dual-Mode Gate)"
+        type: boolean
+        default: false
+
+jobs:
+  sdlc:
+    uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-sdlc-orchestrator.yml@main
+    with:
+      approve_production: ${{ inputs.approve_production || false }}
+    secrets: inherit

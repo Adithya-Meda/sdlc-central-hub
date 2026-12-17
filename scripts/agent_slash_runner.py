@@ -1,0 +1,314 @@
+"""Execute central/downstream SDLC slash-command agents with Copilot layering and safety checks."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from load_config import load_and_clamp_config, resolve_branch_spec
+
+COMMAND_TO_ROLE = {
+    "/research": "requirement-research",
+    "/design": "design-orchestrator",
+    "/approve": "design-review",
+    "/implement": "coding",
+    "/test": "testing",
+    "/docs": "doc-updater",
+    "/fix-comments": "pr-shepherd",
+    "/heal": "pr-shepherd",
+    "/deploy": "release-ops",
+    "/approve-deploy": "release-ops",
+    "/rollback": "release-ops",
+}
+
+FILE_BLOCK_RE = re.compile(
+    r"```file:(?P<path>[^\n\r`]+)\r?\n(?P<content>.*?)```",
+    re.DOTALL,
+)
+
+
+def parse_command(raw_body: str) -> tuple[str, str]:
+    """Extract leading slash command and remaining argument text."""
+    line = (raw_body or "").strip().splitlines()[0] if raw_body and raw_body.strip() else ""
+    parts = line.split(maxsplit=1)
+    cmd = parts[0].lower() if parts else ""
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    return cmd, arg
+
+
+def load_layered_instructions(
+    repo_root: Path,
+    platform_root: Path,
+    role: str,
+    resolved_cfg: dict[str, Any],
+) -> tuple[str, str]:
+    """Assemble instructions: Guardrails -> Repo Copilot (1st priority) OR Central Standards fallback."""
+    sections: list[str] = []
+
+    policy_file = platform_root / "policy" / "central-policy.yml"
+    if policy_file.is_file():
+        sections.append(
+            "## Non-Overridable Security & Governance Guardrails (central-policy.yml)\n"
+            + policy_file.read_text(encoding="utf-8")
+        )
+
+    repo_copilot = repo_root / ".github" / "copilot-instructions.md"
+    instr_dir = repo_root / ".github" / "instructions"
+    extra_instr_files = sorted(instr_dir.glob("*.md")) if instr_dir.is_dir() else []
+
+    has_repo_copilot = repo_copilot.is_file() and bool(repo_copilot.read_text(encoding="utf-8").strip())
+    has_extra_instr = any(p.read_text(encoding="utf-8").strip() for p in extra_instr_files)
+
+    if has_repo_copilot or has_extra_instr:
+        instruction_source = "repo_copilot_instructions"
+        sections.append(
+            "## Priority 1 — Repository Copilot Instructions (Authoritative Engineering & Review Rules)\n"
+            "Follow these repository instructions as 1st priority for all code, review, and formatting rules."
+        )
+        if has_repo_copilot:
+            sections.append(repo_copilot.read_text(encoding="utf-8"))
+        for md_file in extra_instr_files:
+            text = md_file.read_text(encoding="utf-8").strip()
+            if text:
+                sections.append(f"### Repository Instruction File ({md_file.name})\n{text}")
+    else:
+        instruction_source = "central_agent_fallback"
+        default_standards = platform_root / "policy" / "default-engineering-standards.md"
+        sections.append(
+            "## Priority 1 (Fallback) — Central Enterprise Engineering & Agent Standards\n"
+            "No repository `.github/copilot-instructions.md` was found. "
+            "Follow these central enterprise standards and agent instructions as 1st priority."
+        )
+        if default_standards.is_file():
+            sections.append(default_standards.read_text(encoding="utf-8"))
+
+    repo_agent = repo_root / ".github" / "agents" / f"{role}.agent.md"
+    central_agent = platform_root / "agents" / f"{role}.agent.md"
+    agent_file = repo_agent if repo_agent.is_file() else central_agent
+    if agent_file.is_file():
+        sections.append(f"## Active Role Specification ({role})\n" + agent_file.read_text(encoding="utf-8"))
+
+    sections.append(
+        "## Resolved Repository Configuration (sdlc-config.yml)\n```json\n"
+        + json.dumps(resolved_cfg, indent=2)
+        + "\n```"
+    )
+
+    return "\n\n".join(sections), instruction_source
+
+
+def is_path_protected(rel_path: str, protected_prefixes: list[str]) -> bool:
+    """Check whether a relative path falls inside any central/repo protected path."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    for prefix in protected_prefixes:
+        clean_prefix = prefix.replace("\\", "/").lstrip("./")
+        if clean_prefix.endswith("*") and norm.startswith(clean_prefix[:-1]):
+            return True
+        if norm == clean_prefix.rstrip("/") or norm.startswith(clean_prefix):
+            return True
+    return False
+
+
+def has_destructive_pattern(content: str, patterns: list[str]) -> str | None:
+    """Detect blocked destructive SQL/shell patterns in generated output."""
+    upper = content.upper()
+    for pat in patterns:
+        if pat.upper() in upper:
+            return pat
+    return None
+
+
+def has_blocked_dockerfile_pattern(
+    rel_path: str,
+    content: str,
+    regex_patterns: list[str],
+) -> str | None:
+    """Enforce strict container hardening checks on Dockerfile writes."""
+    if not Path(rel_path).name.lower().startswith("dockerfile"):
+        return None
+    for pat in regex_patterns:
+        if re.search(pat, content):
+            return pat
+    return None
+
+
+def safe_write_blocks(
+    markdown_response: str,
+    repo_root: Path,
+    resolved_cfg: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Write ```file:path``` blocks only when allowed by autonomy_mode and guardrails."""
+    written: list[str] = []
+    blocked: list[str] = []
+    if resolved_cfg["autonomy_mode"] == "observe_only":
+        return written, ["autonomy_mode is observe_only; file writes skipped."]
+
+    guard = resolved_cfg["guardrails"]
+    protected = guard.get("protected_paths", [])
+    destructive = guard.get("blocked_destructive_patterns", [])
+    docker_regexes = guard.get("blocked_dockerfile_regexes", [])
+    root_resolved = repo_root.resolve()
+
+    for match in FILE_BLOCK_RE.finditer(markdown_response):
+        rel = match.group("path").strip()
+        content = match.group("content")
+        target = (root_resolved / rel).resolve()
+
+        if root_resolved not in target.parents and target != root_resolved:
+            blocked.append(f"{rel} (path traversal rejected)")
+            continue
+        if is_path_protected(rel, protected):
+            blocked.append(f"{rel} (protected path)")
+            continue
+        bad_pat = has_destructive_pattern(content, destructive)
+        if bad_pat:
+            blocked.append(f"{rel} (contains blocked pattern: {bad_pat})")
+            continue
+        bad_docker = has_blocked_dockerfile_pattern(rel, content, docker_regexes)
+        if bad_docker:
+            blocked.append(f"{rel} (violates strict Dockerfile policy)")
+            continue
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        written.append(rel)
+
+    return written, blocked
+
+
+def call_copilot_models(
+    system_prompt: str,
+    user_prompt: str,
+    token: str,
+    model: str = "openai/gpt-4.1",
+) -> str:
+    """Invoke GitHub Models inference endpoint using repository/workflow token."""
+    endpoint = os.environ.get(
+        "GITHUB_MODELS_URL",
+        "https://models.github.ai/inference/chat/completions",
+    )
+    payload = json.dumps(
+        {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.2,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        method="POST",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "sdlc-agentic-platform",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    return body["choices"][0]["message"]["content"]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run slash-command SDLC agent.")
+    parser.add_argument("--repo-root", type=Path, default=Path("."))
+    parser.add_argument(
+        "--platform-root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+    )
+    parser.add_argument("--command", default=os.environ.get("COMMAND_BODY", ""))
+    parser.add_argument("--issue-number", default=os.environ.get("ISSUE_NUMBER", "0"))
+    parser.add_argument("--issue-title", default=os.environ.get("ISSUE_TITLE", "task"))
+    parser.add_argument("--issue-body", default=os.environ.get("ISSUE_BODY", ""))
+    parser.add_argument("--work-type", default=os.environ.get("WORK_TYPE", "feature"))
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    cmd, extra_args = parse_command(args.command)
+    role = COMMAND_TO_ROLE.get(cmd)
+    if not role:
+        print(f"Unsupported or control-only slash command: {cmd!r}", file=sys.stderr)
+        return 1
+
+    resolved = load_and_clamp_config(
+        args.repo_root.resolve(),
+        args.platform_root.resolve() / "policy" / "central-policy.yml",
+    )
+    branch_spec = resolve_branch_spec(
+        resolved,
+        args.work_type,
+        args.issue_number,
+        args.issue_title,
+    )
+    system_prompt, instruction_source = load_layered_instructions(
+        args.repo_root.resolve(),
+        args.platform_root.resolve(),
+        role,
+        resolved,
+    )
+    user_prompt = (
+        f"Command: {cmd} {extra_args}\n"
+        f"Issue #{args.issue_number}: {args.issue_title}\n"
+        f"Resolved Target Branch: {branch_spec['branch']} -> {branch_spec['target_base']}\n"
+        f"Instruction Priority Source: {instruction_source}\n\n"
+        f"Context:\n{args.issue_body}\n\n"
+        "Output any file changes as fenced blocks formatted strictly as:\n"
+        "```file:relative/path/to/file\n<contents>\n```"
+    )
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "role": role,
+                    "branch": branch_spec,
+                    "instruction_source": instruction_source,
+                    "system_chars": len(system_prompt),
+                }
+            )
+        )
+        return 0
+
+    token = os.environ.get("GH_MODELS_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        print("GH_MODELS_TOKEN or GITHUB_TOKEN is required.", file=sys.stderr)
+        return 1
+
+    try:
+        model = os.environ.get("COPILOT_MODEL", "openai/gpt-4.1")
+        reply = call_copilot_models(system_prompt, user_prompt, token, model=model)
+    except (urllib.error.URLError, KeyError, IndexError, json.JSONDecodeError) as exc:
+        print(f"Copilot inference failed: {exc}", file=sys.stderr)
+        return 1
+
+    written, blocked = safe_write_blocks(reply, args.repo_root.resolve(), resolved)
+    summary_path = args.repo_root / ".sdlc-agent-output.md"
+    summary_path.write_text(reply, encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "role": role,
+                "branch": branch_spec,
+                "instruction_source": instruction_source,
+                "written": written,
+                "blocked": blocked,
+            }
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

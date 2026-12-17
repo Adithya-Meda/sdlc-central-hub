@@ -1,0 +1,126 @@
+name: Reusable Security and Quality Adapters
+
+on:
+  workflow_call:
+    inputs:
+      config_json:
+        required: true
+        type: string
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SNYK_TOKEN:
+        required: false
+      PLATFORM_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  trivy-scan:
+    if: contains(fromJSON(inputs.config_json).security_and_quality.managed_tools, 'trivy')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Trivy filesystem and IaC/Helm scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-fs.sarif
+          severity: ${{ fromJSON(inputs.config_json).security_and_quality.fail_on_severity || 'HIGH' }},CRITICAL
+      - uses: actions/upload-artifact@v4
+        with:
+          name: security-reports-trivy
+          path: trivy-fs.sarif
+
+  gitleaks-scan:
+    if: contains(fromJSON(inputs.config_json).security_and_quality.managed_tools, 'gitleaks')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
+      - name: Upload SARIF if present
+        if: hashFiles('results.sarif') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports-gitleaks
+          path: results.sarif
+
+  sonarqube-scan:
+    if: contains(fromJSON(inputs.config_json).security_and_quality.managed_tools, 'sonarqube')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate SonarQube credentials
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+        run: |
+          if [ -z "$SONAR_TOKEN" ] || [ -z "$SONAR_HOST_URL" ]; then
+            echo "::error::sonarqube is enabled in sdlc-config.yml, but SONAR_TOKEN secret or SONAR_HOST_URL variable is missing."
+            exit 1
+          fi
+      - name: Run SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+  normalize-findings:
+    needs: [trivy-scan, gitleaks-scan, sonarqube-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout central platform scripts
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+
+      - name: Download security report artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: security-reports-*
+          path: raw-reports
+          merge-multiple: true
+        continue-on-error: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Normalize all findings into findings-summary.json
+        run: |
+          mkdir -p raw-reports
+          python platform/scripts/normalize_findings.py \
+            --input-dir raw-reports \
+            --output findings-summary.json \
+            --fail-on-severity "${{ fromJSON(inputs.config_json).security_and_quality.fail_on_severity || 'HIGH' }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: findings-summary
+          path: findings-summary.json

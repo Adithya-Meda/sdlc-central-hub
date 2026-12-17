@@ -1,0 +1,52 @@
+name: Reusable Multi-Hop Branch Promotion
+
+on:
+  workflow_call:
+    inputs:
+      config_json:
+        required: true
+        type: string
+      promotion_target_json:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  open-promotion-pr:
+    if: >
+      github.event_name == 'push' &&
+      fromJSON(inputs.config_json).autonomy_mode != 'observe_only' &&
+      fromJSON(inputs.promotion_target_json).auto_open_pr == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create or update upstream promotion PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC_BRANCH: ${{ fromJSON(inputs.promotion_target_json).source_branch }}
+          DST_BRANCH: ${{ fromJSON(inputs.promotion_target_json).target_branch }}
+        run: |
+          if [ -z "$SRC_BRANCH" ] || [ -z "$DST_BRANCH" ] || [ "$SRC_BRANCH" = "$DST_BRANCH" ]; then
+            echo "No promotion hop needed."
+            exit 0
+          fi
+          git fetch origin "$SRC_BRANCH" "$DST_BRANCH"
+          AHEAD=$(git rev-list --count "origin/${DST_BRANCH}..origin/${SRC_BRANCH}")
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "${SRC_BRANCH} has no new commits ahead of ${DST_BRANCH}."
+            exit 0
+          fi
+          EXISTING=$(gh pr list --head "$SRC_BRANCH" --base "$DST_BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            echo "Promotion PR #${EXISTING} (${SRC_BRANCH} -> ${DST_BRANCH}) is already open and updated."
+          else
+            gh pr create --head "$SRC_BRANCH" --base "$DST_BRANCH" \
+              --title "chore(promote): promote ${SRC_BRANCH} to ${DST_BRANCH}" \
+              --body "Automated upstream promotion PR per \`.github/sdlc-config.yml\` \`promotion_chain\`. Requires all status checks and human CODEOWNERS approval to merge."
+          fi

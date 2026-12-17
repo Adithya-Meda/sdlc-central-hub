@@ -1,0 +1,76 @@
+name: Reusable SDLC Orchestrator
+
+on:
+  workflow_call:
+    inputs:
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+      approve_production:
+        type: boolean
+        default: false
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SNYK_TOKEN:
+        required: false
+      AWS_ROLE_ARN:
+        required: false
+      KUBECONFIG_B64:
+        required: false
+      REGISTRY_USERNAME:
+        required: false
+      REGISTRY_PASSWORD:
+        required: false
+      PLATFORM_TOKEN:
+        required: false
+
+jobs:
+  ci:
+    uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-ci.yml@main
+    with:
+      platform_repo: ${{ inputs.platform_repo }}
+      platform_ref: ${{ inputs.platform_ref }}
+    secrets:
+      PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+
+  security:
+    needs: ci
+    uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-security.yml@main
+    with:
+      config_json: ${{ needs.ci.outputs.config_json }}
+      allowed_deploy_envs_json: ${{ needs.ci.outputs.allowed_deploy_envs_json }}
+      platform_repo: ${{ inputs.platform_repo }}
+      platform_ref: ${{ inputs.platform_ref }}
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+
+  deploy:
+    needs: [ci, security]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-docker-k8s-deploy.yml@main
+    with:
+      config_json: ${{ needs.ci.outputs.config_json }}
+      allowed_deploy_envs_json: ${{ needs.ci.outputs.allowed_deploy_envs_json }}
+      platform_repo: ${{ inputs.platform_repo }}
+      platform_ref: ${{ inputs.platform_ref }}
+      approve_production: ${{ inputs.approve_production }}
+    secrets:
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+      PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+
+  promote:
+    needs: [ci, security, deploy]
+    if: always() && needs.ci.result == 'success' && needs.security.result == 'success' && needs.ci.outputs.has_promotion_target == 'true' && github.event_name == 'push'
+    uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-promotion.yml@main
+    with:
+      config_json: ${{ needs.ci.outputs.config_json }}
+      promotion_target_json: ${{ needs.ci.outputs.promotion_target_json }}

@@ -1,0 +1,276 @@
+"""Unit tests for central SDLC config clamping, findings normalization, and gates."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "rollout"))
+
+from agent_slash_runner import COMMAND_TO_ROLE, load_layered_instructions, safe_write_blocks  # noqa: E402
+from gate_enforcer import is_authorized_approver  # noqa: E402
+from load_config import (  # noqa: E402
+    get_allowed_deploy_environments,
+    load_and_clamp_config,
+    match_branch_pattern,
+    resolve_branch_spec,
+    resolve_promotion_target,
+)
+from normalize_findings import parse_sarif_file  # noqa: E402
+from sync_downstream import load_and_validate_inventory  # noqa: E402
+
+POLICY_PATH = ROOT / "policy" / "central-policy.yml"
+
+
+class PlatformTests(unittest.TestCase):
+    def test_clamps_heal_attempts_and_resolves_custom_branches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gh_dir = repo / ".github"
+            gh_dir.mkdir()
+            (gh_dir / "sdlc-config.yml").write_text(
+                "version: 1\n"
+                "autonomy_mode: autonomous\n"
+                "ai_engine: copilot\n"
+                "branching:\n"
+                "  default_branch: master\n"
+                "  rules:\n"
+                "    bugfix:\n"
+                "      branch: 'efix/{id}-{slug}'\n"
+                "      target_base: auto\n"
+                "guardrails:\n"
+                "  max_heal_attempts: 99\n"
+                "ghas:\n"
+                "  enabled: true\n"
+                "  secret_scanning_action: escalate_only\n",
+                encoding="utf-8",
+            )
+            cfg = load_and_clamp_config(repo, POLICY_PATH)
+            self.assertEqual(cfg["guardrails"]["max_heal_attempts"], 3)
+            self.assertEqual(cfg["branching"]["resolved_default_branch"], "master")
+            spec = resolve_branch_spec(cfg, "bugfix", 42, "Fix Login Null Check")
+            self.assertEqual(spec["branch"], "efix/42-fix-login-null-check")
+            self.assertEqual(spec["target_base"], "master")
+
+    def test_blocks_non_copilot_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gh_dir = repo / ".github"
+            gh_dir.mkdir()
+            (gh_dir / "sdlc-config.yml").write_text(
+                "version: 1\nai_engine: external-llm\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_and_clamp_config(repo, POLICY_PATH)
+
+    def test_safe_write_blocks_protected_paths_and_destructive_sql(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            (repo / ".github" / "sdlc-config.yml").write_text(
+                "version: 1\nautonomy_mode: autonomous\n",
+                encoding="utf-8",
+            )
+            cfg = load_and_clamp_config(repo, POLICY_PATH)
+            reply = (
+                "```file:.github/workflows/evil.yml\nname: bad\n```\n"
+                "```file:migrations/01.sql\nDROP TABLE users;\n```\n"
+                "```file:src/ok.py\nprint('ok')\n```"
+            )
+            written, blocked = safe_write_blocks(reply, repo, cfg)
+            self.assertEqual(written, ["src/ok.py"])
+            self.assertEqual(len(blocked), 2)
+
+    def test_sarif_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sarif = Path(tmp) / "trivy.sarif"
+            sarif.write_text(
+                json.dumps(
+                    {
+                        "runs": [
+                            {
+                                "tool": {"driver": {"name": "Trivy", "rules": []}},
+                                "results": [
+                                    {
+                                        "ruleId": "CVE-2026-0001",
+                                        "level": "error",
+                                        "message": {"text": "Critical vuln"},
+                                        "locations": [
+                                            {
+                                                "physicalLocation": {
+                                                    "artifactLocation": {"uri": "Dockerfile"},
+                                                    "region": {"startLine": 3},
+                                                }
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            findings = parse_sarif_file(sarif, "HIGH")
+            self.assertEqual(len(findings), 1)
+            self.assertTrue(findings[0]["blocking"])
+
+    def test_gate_enforcer_rejects_bots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            co = Path(tmp) / "CODEOWNERS"
+            co.write_text("* @alice\n", encoding="utf-8")
+            ok_bot, _ = is_authorized_approver("github-actions[bot]", "OWNER", co, True)
+            ok_human, _ = is_authorized_approver("alice", "OWNER", co, True)
+            self.assertFalse(ok_bot)
+            self.assertTrue(ok_human)
+
+    def test_rollout_inventory_validates_csv(self) -> None:
+        rows = load_and_validate_inventory(ROOT / "rollout" / "repos.csv")
+        self.assertGreaterEqual(len(rows), 1)
+
+    def test_doc_updater_agent_mapped_and_layered(self) -> None:
+        self.assertEqual(COMMAND_TO_ROLE["/docs"], "doc-updater")
+        self.assertTrue((ROOT / "agents" / "doc-updater.agent.md").is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            (repo / ".github" / "copilot-instructions.md").write_text(
+                "Keep docs concise.\n",
+                encoding="utf-8",
+            )
+            cfg = load_and_clamp_config(repo, POLICY_PATH)
+            prompt, source = load_layered_instructions(repo, ROOT, "doc-updater", cfg)
+            self.assertEqual(source, "repo_copilot_instructions")
+            self.assertIn("Priority 1 — Repository Copilot Instructions", prompt)
+            self.assertIn("Keep docs concise.", prompt)
+            self.assertIn("Documentation & Changelog Update Agent", prompt)
+
+    def test_falls_back_to_central_standards_when_no_copilot_instructions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            cfg = load_and_clamp_config(repo, POLICY_PATH)
+            prompt, source = load_layered_instructions(repo, ROOT, "coding", cfg)
+            self.assertEqual(source, "central_agent_fallback")
+            self.assertIn("Priority 1 (Fallback) — Central Enterprise Engineering", prompt)
+            self.assertIn("Enterprise Default Engineering & Security Standards", prompt)
+            self.assertIn("Implementation Coding Agent", prompt)
+
+    def test_blocks_insecure_dockerfiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            (repo / ".github" / "sdlc-config.yml").write_text(
+                "version: 1\nautonomy_mode: autonomous\n",
+                encoding="utf-8",
+            )
+            cfg = load_and_clamp_config(repo, POLICY_PATH)
+            reply = (
+                "```file:services/api/Dockerfile\n"
+                "FROM node:latest\n"
+                "USER root\n"
+                "ENV API_KEY=hardcoded\n"
+                "```\n"
+                "```file:services/web/Dockerfile\n"
+                "FROM nginx:1.27-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                "USER 10001:10001\n"
+                "```"
+            )
+            written, blocked = safe_write_blocks(reply, repo, cfg)
+            self.assertEqual(written, ["services/web/Dockerfile"])
+            self.assertEqual(len(blocked), 1)
+            self.assertIn("violates strict Dockerfile policy", blocked[0])
+
+    def test_wildcard_branch_matching_and_deploy_env_filtering(self) -> None:
+        patterns = ["main", "de/*", "release/**", "!de/wip-*"]
+        self.assertTrue(match_branch_pattern("main", patterns))
+        self.assertTrue(match_branch_pattern("de/123-auth", patterns))
+        self.assertTrue(match_branch_pattern("release/2026/v1", patterns))
+        self.assertFalse(match_branch_pattern("de/wip-experiment", patterns))
+        self.assertFalse(match_branch_pattern("feature/other", patterns))
+        self.assertTrue(match_branch_pattern("anything/custom", ["**"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            (repo / ".github" / "sdlc-config.yml").write_text(
+                "version: 1\n"
+                "deployment:\n"
+                "  runtime: kubernetes_helm\n"
+                "  environments:\n"
+                "    - name: staging\n"
+                "      branch_patterns: ['develop', 'release/*']\n"
+                "    - name: production\n"
+                "      branch_patterns: ['main', 'release/*']\n",
+                encoding="utf-8",
+            )
+            cfg = load_and_clamp_config(repo, POLICY_PATH)
+            self.assertEqual(get_allowed_deploy_environments(cfg, "develop"), ["staging"])
+            self.assertEqual(
+                get_allowed_deploy_environments(cfg, "release/v1.0"),
+                ["staging", "production"],
+            )
+            self.assertEqual(get_allowed_deploy_environments(cfg, "de/99-feat"), [])
+
+    def test_sequential_branch_creation_and_promotion_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            (repo / ".github" / "sdlc-config.yml").write_text(
+                "version: 1\n"
+                "branching:\n"
+                "  default_branch: master\n"
+                "  promotion_chain:\n"
+                "    - branch: develop\n"
+                "      next_target: staging\n"
+                "      auto_open_pr: true\n"
+                "    - branch: staging\n"
+                "      next_target: auto\n"
+                "      auto_open_pr: true\n"
+                "  rules:\n"
+                "    feature:\n"
+                "      branch: 'feature_v1.0.{next_patch}'\n"
+                "      target_base: develop\n"
+                "    hotfix:\n"
+                "      branch: 'hotfix_v{next_seq}'\n"
+                "      target_base: auto\n",
+                encoding="utf-8",
+            )
+            cfg = load_and_clamp_config(repo, POLICY_PATH)
+
+            first = resolve_branch_spec(cfg, "feature", 10, "Initial", existing_branches=["develop", "master"])
+            self.assertEqual(first, {"branch": "feature_v1.0.0", "target_base": "develop"})
+
+            second = resolve_branch_spec(
+                cfg,
+                "feature",
+                11,
+                "Next",
+                existing_branches=["develop", "feature_v1.0.0", "feature_v1.0.1"],
+            )
+            self.assertEqual(second, {"branch": "feature_v1.0.2", "target_base": "develop"})
+
+            hotfix = resolve_branch_spec(cfg, "hotfix", 12, "Urgent", existing_branches=["hotfix_v1"])
+            self.assertEqual(hotfix, {"branch": "hotfix_v2", "target_base": "master"})
+
+            hop1 = resolve_promotion_target(cfg, "develop")
+            self.assertEqual(
+                hop1,
+                {"source_branch": "develop", "target_branch": "staging", "auto_open_pr": True},
+            )
+            hop2 = resolve_promotion_target(cfg, "staging")
+            self.assertEqual(
+                hop2,
+                {"source_branch": "staging", "target_branch": "master", "auto_open_pr": True},
+            )
+            self.assertIsNone(resolve_promotion_target(cfg, "master"))
+
+
+if __name__ == "__main__":
+    unittest.main()

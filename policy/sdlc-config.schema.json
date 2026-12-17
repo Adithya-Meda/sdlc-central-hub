@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Adithya-Meda/sdlc-central-hub/policy/sdlc-config.schema.json",
+  "title": "Universal SDLC Configuration",
+  "type": "object",
+  "required": ["version"],
+  "additionalProperties": true,
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "autonomy_mode": {
+      "type": "string",
+      "enum": ["observe_only", "assist", "autonomous"],
+      "default": "assist"
+    },
+    "ai_engine": {
+      "type": "string",
+      "enum": ["copilot"],
+      "default": "copilot"
+    },
+    "runners": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        }
+      }
+    },
+    "branching": {
+      "type": "object",
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["github_flow", "gitflow", "trunk_based", "custom"]
+        },
+        "default_branch": { "type": "string", "default": "auto" },
+        "commit_style": {
+          "type": "string",
+          "enum": ["conventional", "jira_prefix", "freeform"]
+        },
+        "fallback_rule": { "type": "string", "default": "feature" },
+        "watched_branch_patterns": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["**"]
+        },
+        "promotion_chain": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["branch", "next_target"],
+            "properties": {
+              "branch": { "type": "string", "minLength": 1 },
+              "next_target": { "type": "string", "minLength": 1 },
+              "auto_open_pr": { "type": "boolean", "default": true }
+            }
+          }
+        },
+        "rules": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["branch", "target_base"],
+            "properties": {
+              "branch": { "type": "string", "minLength": 3 },
+              "target_base": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "properties": {
+        "stack": { "type": "string" },
+        "working_directory": { "type": "string", "default": "." },
+        "install_cmd": { "type": "string" },
+        "lint_cmd": { "type": "string" },
+        "test_cmd": { "type": "string" },
+        "build_cmd": { "type": "string" },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "path"],
+            "properties": {
+              "name": { "type": "string" },
+              "path": { "type": "string" },
+              "dockerfile": { "type": "string" },
+              "test_cmd": { "type": "string" },
+              "lint_cmd": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "security_and_quality": {
+      "type": "object",
+      "properties": {
+        "managed_tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "ghas-codeql",
+              "sonarqube",
+              "trivy",
+              "semgrep",
+              "snyk",
+              "checkov",
+              "gitleaks",
+              "hadolint",
+              "custom_sarif"
+            ]
+          }
+        },
+        "watch_workflows": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "fail_on_severity": {
+          "type": "string",
+          "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+          "default": "HIGH"
+        }
+      }
+    },
+    "ghas": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "auto_triage_dependabot": { "type": "boolean", "default": true },
+        "auto_heal_dependabot_prs": { "type": "boolean", "default": false },
+        "auto_fix_code_scanning": { "type": "boolean", "default": false },
+        "secret_scanning_action": {
+          "type": "string",
+          "const": "escalate_only"
+        }
+      }
+    },
+    "guardrails": {
+      "type": "object",
+      "properties": {
+        "max_heal_attempts": { "type": "integer", "minimum": 0, "maximum": 3 },
+        "require_plan_approval": { "type": "boolean", "default": true },
+        "kill_switch_label": { "type": "string", "default": "ai-paused" },
+        "protected_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "properties": {
+        "runtime": {
+          "type": "string",
+          "enum": ["kubernetes_helm", "kubernetes_argocd", "ecs_fargate", "app_runner", "aws_sam", "none"]
+        },
+        "chart_path": { "type": "string" },
+        "registry": { "type": "string" },
+        "environments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" },
+              "auto_deploy": { "type": "boolean", "default": false },
+              "manual_approval": { "type": "boolean", "default": true },
+              "health_url": { "type": "string" },
+              "branch_patterns": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

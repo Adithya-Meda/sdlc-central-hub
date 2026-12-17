@@ -1,0 +1,149 @@
+name: Reusable SDLC CI
+
+on:
+  workflow_call:
+    inputs:
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+    secrets:
+      PLATFORM_TOKEN:
+        required: false
+    outputs:
+      config_json:
+        description: "Resolved and policy-clamped SDLC configuration JSON"
+        value: ${{ jobs.load-config.outputs.config_json }}
+      managed_tools_json:
+        description: "Enabled managed security/quality tools JSON array"
+        value: ${{ jobs.load-config.outputs.managed_tools_json }}
+      autonomy_mode:
+        description: "Resolved autonomy mode"
+        value: ${{ jobs.load-config.outputs.autonomy_mode }}
+      default_branch:
+        description: "Resolved default branch"
+        value: ${{ jobs.load-config.outputs.default_branch }}
+      deploy_runtime:
+        description: "Resolved deployment runtime"
+        value: ${{ jobs.load-config.outputs.deploy_runtime }}
+      allowed_deploy_envs_json:
+        description: "Deploy environments whose branch_patterns match the current branch"
+        value: ${{ jobs.load-config.outputs.allowed_deploy_envs_json }}
+      promotion_target_json:
+        description: "Resolved next promotion_chain hop JSON"
+        value: ${{ jobs.load-config.outputs.promotion_target_json }}
+      has_promotion_target:
+        description: "Whether an automatic promotion PR hop applies"
+        value: ${{ jobs.load-config.outputs.has_promotion_target }}
+
+permissions:
+  contents: read
+
+jobs:
+  load-config:
+    runs-on: ubuntu-latest
+    outputs:
+      config_json: ${{ steps.resolve.outputs.config_json }}
+      managed_tools_json: ${{ steps.resolve.outputs.managed_tools_json }}
+      autonomy_mode: ${{ steps.resolve.outputs.autonomy_mode }}
+      default_branch: ${{ steps.resolve.outputs.default_branch }}
+      deploy_runtime: ${{ steps.resolve.outputs.deploy_runtime }}
+      allowed_deploy_envs_json: ${{ steps.resolve.outputs.allowed_deploy_envs_json }}
+      promotion_target_json: ${{ steps.resolve.outputs.promotion_target_json }}
+      has_promotion_target: ${{ steps.resolve.outputs.has_promotion_target }}
+      services_json: ${{ steps.services.outputs.services_json }}
+      has_services: ${{ steps.services.outputs.has_services }}
+    steps:
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+        with:
+          path: app
+
+      - name: Checkout central platform repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+
+      - name: Resolve and policy-clamp SDLC configuration
+        id: resolve
+        run: |
+          python platform/scripts/load_config.py \
+            --repo-root app \
+            --policy-path platform/policy/central-policy.yml
+
+      - name: Extract service matrix
+        id: services
+        env:
+          CFG_JSON: ${{ steps.resolve.outputs.config_json }}
+        run: |
+          python - <<'PY'
+          import json, os
+          cfg = json.loads(os.environ["CFG_JSON"])
+          services = cfg.get("build", {}).get("services", [])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"has_services={'true' if services else 'false'}\n")
+              fh.write(f"services_json={json.dumps(services)}\n")
+          PY
+
+  ci-single:
+    needs: load-config
+    if: needs.load-config.outputs.has_services == 'false'
+    runs-on: ${{ fromJSON(needs.load-config.outputs.config_json).runners.default || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run configured install, lint, test, and build
+        env:
+          CFG_JSON: ${{ needs.load-config.outputs.config_json }}
+        run: |
+          python - <<'PY'
+          import json, os, subprocess
+          cfg = json.loads(os.environ["CFG_JSON"])
+          build = cfg.get("build", {})
+          cwd = build.get("working_directory", ".")
+          for key in ("install_cmd", "lint_cmd", "test_cmd", "build_cmd"):
+              cmd = (build.get(key) or "").strip()
+              if cmd:
+                  print(f"==> Running {key}: {cmd}")
+                  subprocess.run(cmd, shell=True, cwd=cwd, check=True)
+          PY
+
+  ci-microservices:
+    needs: load-config
+    if: needs.load-config.outputs.has_services == 'true'
+    runs-on: ${{ fromJSON(needs.load-config.outputs.config_json).runners.default || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.load-config.outputs.services_json) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js if package.json exists
+        if: hashFiles(format('{0}/package.json', matrix.service.path)) != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install, lint, and test microservice ${{ matrix.service.name }}
+        working-directory: ${{ matrix.service.path }}
+        env:
+          LINT_CMD: ${{ matrix.service.lint_cmd || '' }}
+          TEST_CMD: ${{ matrix.service.test_cmd || '' }}
+        run: |
+          if [ -f package-lock.json ]; then npm ci; elif [ -f package.json ]; then npm install --no-audit --no-fund; fi
+          if [ -n "$LINT_CMD" ]; then eval "$LINT_CMD"; fi
+          if [ -n "$TEST_CMD" ]; then eval "$TEST_CMD"; fi

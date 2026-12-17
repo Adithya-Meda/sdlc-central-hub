@@ -1,0 +1,30 @@
+# Thin downstream IssueOps caller. Copy to `.github/workflows/sdlc-issueops.yml`.
+name: SDLC IssueOps
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "Slash command (e.g., /research, /design, /approve, /implement, /test, /docs, /fix-comments, /heal, /promote)"
+        required: true
+        type: string
+      issue_number:
+        description: "Target Issue or PR number"
+        required: true
+        type: string
+      work_type:
+        description: "Branch rule key (feature, bugfix, hotfix, release)"
+        required: false
+        default: "feature"
+        type: string
+
+jobs:
+  issueops:
+    uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-issueops.yml@main
+    with:
+      command: ${{ inputs.command || '' }}
+      issue_number: ${{ inputs.issue_number || '' }}
+      work_type: ${{ inputs.work_type || 'feature' }}
+    secrets: inherit

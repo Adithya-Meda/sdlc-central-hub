@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.sdlc-agent-output.md
+.env
+*.pem
+*.key
