@@ -21,6 +21,8 @@ on:
     secrets:
       GH_MODELS_TOKEN:
         required: false
+      COPILOT_GITHUB_TOKEN:
+        required: false
       APP_ID:
         required: false
       APP_PRIVATE_KEY:
@@ -173,12 +175,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
           COMMAND_BODY: ${{ github.event.comment.body || inputs.command }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
           ISSUE_TITLE: ${{ github.event.issue.title || 'task' }}
           ISSUE_BODY: ${{ github.event.issue.body || '' }}
           WORK_TYPE: ${{ inputs.work_type || 'feature' }}
         run: |
+          if [ -z "$ISSUE_BODY" ] && [ -n "$ISSUE_NUMBER" ]; then
+            ISSUE_TITLE=$(gh issue view "$ISSUE_NUMBER" --repo "${{ github.repository }}" --json title --jq '.title' || echo "$ISSUE_TITLE")
+            ISSUE_BODY=$(gh issue view "$ISSUE_NUMBER" --repo "${{ github.repository }}" --json body --jq '.body' || echo "")
+            export ISSUE_TITLE ISSUE_BODY
+          fi
           python platform/scripts/agent_slash_runner.py \
             --repo-root app \
             --platform-root platform

@@ -281,9 +281,13 @@ def main() -> int:
         )
         return 0
 
-    token = os.environ.get("GH_MODELS_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
+    token = (
+        os.environ.get("GH_MODELS_TOKEN")
+        or os.environ.get("COPILOT_GITHUB_TOKEN")
+        or os.environ.get("GITHUB_TOKEN", "")
+    )
     if not token:
-        print("GH_MODELS_TOKEN or GITHUB_TOKEN is required.", file=sys.stderr)
+        print("GH_MODELS_TOKEN, COPILOT_GITHUB_TOKEN, or GITHUB_TOKEN is required.", file=sys.stderr)
         return 1
 
     try:
