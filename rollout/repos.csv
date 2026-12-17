@@ -1,2 +1,3 @@
 owner,repo,default_branch,runtime,autonomy_mode,pilot
-Adithya-Meda,ekofuse-microservices,main,kubernetes_helm,assist,true
+Adithya-Meda,ekofuse-microservices,main,ecs_fargate,assist,true
+Adithya-Meda,ekofuse-sdlc-client,main,ecs_fargate,assist,true
