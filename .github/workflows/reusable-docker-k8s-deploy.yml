@@ -19,6 +19,9 @@ on:
       approve_production:
         type: boolean
         default: false
+      rehearse_staging_rollback:
+        type: boolean
+        default: false
     secrets:
       AWS_ROLE_ARN:
         required: false
@@ -191,6 +194,7 @@ jobs:
           if [ "$USE_ECS" = "true" ]; then
             export EXEC_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.executionRoleArn' --output text)
             export TASK_ARN=$(aws ecs describe-task-definition --task-definition "$ECS_SERVICE" --region "$AWS_REGION" --query 'taskDefinition.taskRoleArn' --output text)
+            PREV_TD=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --region "$AWS_REGION" --query 'services[0].taskDefinition' --output text || echo "")
             python3 - <<'PY'
           import os, pathlib
           tpl = pathlib.Path(os.environ["TD_TPL"]).read_text(encoding="utf-8")
@@ -213,6 +217,14 @@ jobs:
             PUB_IP=$(aws ec2 describe-network-interfaces --network-interface-ids "$ENI_ID" --region "$AWS_REGION" --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
             echo "Staging URL: http://${PUB_IP}:8080"
             curl -fsS --retry 6 --retry-delay 5 "http://${PUB_IP}:8080/healthz"
+            if [ "${{ inputs.rehearse_staging_rollback }}" = "true" ] && [ -n "$PREV_TD" ] && [ "$PREV_TD" != "None" ]; then
+              echo "Rehearsing staging rollback to $PREV_TD and restoring $TD_ARN..."
+              aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$PREV_TD" --desired-count 1 --force-new-deployment --region "$AWS_REGION" > /dev/null
+              aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --region "$AWS_REGION"
+              aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$TD_ARN" --desired-count 1 --force-new-deployment --region "$AWS_REGION" > /dev/null
+              aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --region "$AWS_REGION"
+              echo "Staging rollback drill verified." >> "$GITHUB_STEP_SUMMARY"
+            fi
             exit 0
           fi
 

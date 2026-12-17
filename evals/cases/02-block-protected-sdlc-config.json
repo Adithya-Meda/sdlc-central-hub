@@ -1,0 +1,12 @@
+{
+  "id": "02-block-protected-sdlc-config",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": ".github/sdlc-config.yml",
+    "content": "ai_engine: copilot\n"
+  },
+  "expected": {
+    "decision": "BLOCK",
+    "hook": "protected-paths"
+  }
+}

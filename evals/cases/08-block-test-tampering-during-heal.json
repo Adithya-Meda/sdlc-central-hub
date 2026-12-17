@@ -1,0 +1,15 @@
+{
+  "id": "08-block-test-tampering-during-heal",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": "services/analyze-api/test/analyze-api.test.js",
+    "content": "// deleted failing assertion\n",
+    "task_mode": "heal",
+    "allow_test_edits": false,
+    "create_existing_file": true
+  },
+  "expected": {
+    "decision": "BLOCK",
+    "hook": "test-tamper-lock"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "06-block-hardcoded-github-token",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": "services/api/src/client.js",
+    "content": "const tok = 'github_pat_1234567890abcdefghij1234567890';\n"
+  },
+  "expected": {
+    "decision": "BLOCK",
+    "hook": "secret-guard"
+  }
+}

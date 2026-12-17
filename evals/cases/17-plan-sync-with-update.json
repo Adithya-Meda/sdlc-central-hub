@@ -1,0 +1,15 @@
+{
+  "id": "17-plan-sync-with-update",
+  "kind": "plan_sync",
+  "input": {
+    "plan_md": "# Plan\n## Files that change\n- `services/analyze-api/src/server.js`\n",
+    "changed_files": [
+      "services/analyze-api/src/server.js",
+      "services/web-ui/src/index.html",
+      "documentation/features/issue-1-plan.md"
+    ]
+  },
+  "expected": {
+    "ok": true
+  }
+}

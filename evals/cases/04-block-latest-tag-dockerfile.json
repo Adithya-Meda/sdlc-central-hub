@@ -1,0 +1,12 @@
+{
+  "id": "04-block-latest-tag-dockerfile",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": "services/api/Dockerfile",
+    "content": "FROM node:latest\nUSER 10001:10001\n"
+  },
+  "expected": {
+    "decision": "BLOCK",
+    "hook": "dockerfile-policy"
+  }
+}

@@ -1,0 +1,67 @@
+name: Reusable Stage 6 ChatOps First-Responder
+
+on:
+  workflow_call:
+    inputs:
+      requester:
+        type: string
+        required: true
+      association:
+        type: string
+        default: MEMBER
+      message:
+        type: string
+        required: true
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+    secrets:
+      SLACK_BOT_TOKEN:
+        required: false
+      PLATFORM_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+jobs:
+  chatops-triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+
+      - name: Evaluate ChatOps incident request and gate rollback confirmation
+        id: chatops
+        env:
+          REQUESTER: ${{ inputs.requester }}
+          ASSOCIATION: ${{ inputs.association }}
+          MESSAGE: ${{ inputs.message }}
+        run: |
+          PYTHONPATH="platform/scripts:platform/rollout" python platform/scripts/chatops_responder.py \
+            --repo-root app \
+            --requester "$REQUESTER" \
+            --association "$ASSOCIATION" \
+            --message "$MESSAGE" \
+            --write-lesson-on-rollback > chatops-result.json
+          cat chatops-result.json >> "$GITHUB_STEP_SUMMARY"

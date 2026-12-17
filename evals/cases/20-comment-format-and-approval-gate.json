@@ -1,0 +1,15 @@
+{
+  "id": "20-comment-format-and-approval-gate",
+  "kind": "comment_and_gate",
+  "input": {
+    "cmd": "/research",
+    "raw_reply": "```file:documentation/features/issue-1-research.md\n## Requirement Research Summary\n- Ready\n```",
+    "comments_ctx": "## Design Review Audit — Issue #99\n- **Verdict:** `PASS`",
+    "gate_actor": "Adithya-Meda"
+  },
+  "expected": {
+    "rendered_contains": ["## Requirement Research Summary"],
+    "rendered_absent": ["```file:"],
+    "approval_contains": ["`APPROVED`", "Ready for `/implement`: `YES`"]
+  }
+}

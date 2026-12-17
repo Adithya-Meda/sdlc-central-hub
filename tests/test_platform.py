@@ -22,6 +22,9 @@ from agent_slash_runner import (  # noqa: E402
     load_layered_instructions,
     safe_write_blocks,
 )
+from build_hooks import evaluate_write_hook  # noqa: E402
+from chatops_responder import evaluate_chatops_request  # noqa: E402
+from control_band_monitor import evaluate_bands_config, evaluate_western_electric  # noqa: E402
 from gate_enforcer import is_authorized_approver  # noqa: E402
 from load_config import (  # noqa: E402
     get_allowed_deploy_environments,
@@ -31,7 +34,11 @@ from load_config import (  # noqa: E402
     resolve_promotion_target,
 )
 from normalize_findings import parse_sarif_file  # noqa: E402
+from postmortem_loop import generate_postmortem_artifacts  # noqa: E402
+from run_evals import run_suite  # noqa: E402
+from sdlc_metrics import build_sdlc_metrics_summary  # noqa: E402
 from sync_downstream import load_and_validate_inventory  # noqa: E402
+from verify_plan_sync import check_plan_drift  # noqa: E402
 
 POLICY_PATH = ROOT / "policy" / "central-policy.yml"
 
@@ -281,7 +288,7 @@ class PlatformTests(unittest.TestCase):
             self.assertIsNone(resolve_promotion_target(cfg, "master"))
 
     def test_comment_only_commands_and_markdown_formatting(self) -> None:
-        self.assertEqual(COMMENT_ONLY_COMMANDS, {"/research", "/design", "/approve"})
+        self.assertEqual(COMMENT_ONLY_COMMANDS, {"/intent", "/research", "/design", "/approve"})
         self.assertEqual(PR_CREATING_COMMANDS, {"/implement"})
 
         wrapped = (
@@ -339,6 +346,83 @@ class PlatformTests(unittest.TestCase):
         )
         self.assertIn("`APPROVED`", waived_md)
         self.assertIn("Ready for `/implement`: `YES`", waived_md)
+
+    def test_playbook_hooks_plan_sync_bands_postmortem_chatops_and_evals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github").mkdir()
+            (repo / ".github" / "CODEOWNERS").write_text("* @Adithya-Meda\n", encoding="utf-8")
+            (repo / ".github" / "sdlc-config.yml").write_text(
+                "version: 1\nautonomy_mode: autonomous\n", encoding="utf-8"
+            )
+            cfg = load_and_clamp_config(repo, POLICY_PATH)
+
+            # Test-tampering protection hook blocks edits to existing test files during heal
+            existing_test = repo / "services" / "api" / "test" / "api.test.js"
+            existing_test.parent.mkdir(parents=True, exist_ok=True)
+            existing_test.write_text("assert(true);\n", encoding="utf-8")
+            hook_res = evaluate_write_hook(
+                "services/api/test/api.test.js",
+                "// deleted test\n",
+                repo,
+                cfg,
+                task_mode="heal",
+                allow_test_edits=False,
+            )
+            self.assertEqual(hook_res["decision"], "BLOCK")
+            self.assertEqual(hook_res["hook"], "test-tamper-lock")
+
+            # Plan sync check catches drift and accepts matching updates
+            plan_file = repo / "documentation" / "features" / "issue-1-plan.md"
+            plan_file.parent.mkdir(parents=True, exist_ok=True)
+            plan_file.write_text("## Files that change\n- `services/api/src/index.js`\n", encoding="utf-8")
+            ok_drift, unlisted = check_plan_drift(
+                ["services/api/src/index.js", "services/api/src/extra.js"], [plan_file]
+            )
+            self.assertFalse(ok_drift)
+            self.assertEqual(unlisted, ["services/api/src/extra.js"])
+
+            # Control band Western Electric 3sigma evaluation
+            band_eval = evaluate_western_electric([0.01, 0.02, 0.01, 0.02, 0.01, 0.35])
+            self.assertEqual(band_eval["tier"], "3sigma")
+
+            # Post-mortem lesson + regression eval generation
+            pm = generate_postmortem_artifacts(
+                repo,
+                title="checkout-cache-5xx",
+                metric="post_deploy_5xx_rate",
+                root_cause="Missing tenant_id in cache key.",
+                rollback_target="rev-12",
+                expected_guardrail="Verify cache keys include tenant_id.",
+                date_str="2026-12-17",
+            )
+            self.assertTrue((repo / pm["lesson_file"]).is_file())
+            self.assertTrue((repo / pm["eval_file"]).is_file())
+
+            # ChatOps confirmation gate
+            denied = evaluate_chatops_request(
+                requester="external-user",
+                association="NONE",
+                message="Go.",
+                codeowners_path=repo / ".github" / "CODEOWNERS",
+            )
+            self.assertEqual(denied["action"], "deny_rollback")
+            allowed = evaluate_chatops_request(
+                requester="Adithya-Meda",
+                association="OWNER",
+                message="Go.",
+                codeowners_path=repo / ".github" / "CODEOWNERS",
+            )
+            self.assertEqual(allowed["action"], "execute_rollback")
+
+            # Metrics aggregation
+            metrics = build_sdlc_metrics_summary(repo_root=repo)
+            self.assertEqual(metrics["artifacts"]["lesson_count"], 1)
+
+        # Full 20-case golden eval suite must pass 100%
+        eval_report = run_suite(ROOT / "evals" / "cases", ROOT)
+        self.assertEqual(eval_report["total"], 20)
+        self.assertEqual(eval_report["pass_rate"], 1.0)
 
 
 if __name__ == "__main__":

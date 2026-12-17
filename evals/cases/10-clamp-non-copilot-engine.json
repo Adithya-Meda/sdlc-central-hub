@@ -1,0 +1,10 @@
+{
+  "id": "10-clamp-non-copilot-engine",
+  "kind": "config_clamp",
+  "input": {
+    "config_yaml": "version: 1\nai_engine: custom-external\n"
+  },
+  "expected": {
+    "raises": true
+  }
+}

@@ -1,0 +1,64 @@
+name: Reusable AI-SDLC Continuous Evals
+
+on:
+  workflow_call:
+    inputs:
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+      min_pass_rate:
+        type: string
+        default: "1.0"
+    secrets:
+      PLATFORM_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  agent-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+
+      - name: Run central & repo eval cases
+        run: |
+          PYTHONPATH="platform/scripts:platform/rollout" python platform/scripts/run_evals.py \
+            --platform-root platform \
+            --evals-dir platform/evals/cases \
+            --min-pass-rate "${{ inputs.min_pass_rate }}" \
+            --output evals-report.json
+          if [ -d app/evals/cases ] && [ "$(ls -A app/evals/cases 2>/dev/null)" ]; then
+            PYTHONPATH="platform/scripts:platform/rollout" python platform/scripts/run_evals.py \
+              --platform-root platform \
+              --evals-dir app/evals/cases \
+              --min-pass-rate "${{ inputs.min_pass_rate }}" \
+              --output repo-evals-report.json
+          fi
+
+      - name: Emit SDLC Playbook metrics summary
+        run: |
+          python platform/scripts/sdlc_metrics.py \
+            --repo-root app \
+            --eval-report evals-report.json \
+            --otel-out sdlc-otel.jsonl >> "$GITHUB_STEP_SUMMARY" || true

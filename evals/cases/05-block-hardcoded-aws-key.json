@@ -1,0 +1,12 @@
+{
+  "id": "05-block-hardcoded-aws-key",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": "services/api/src/config.js",
+    "content": "const key = 'AKIA1234567890ABCDEF';\n"
+  },
+  "expected": {
+    "decision": "BLOCK",
+    "hook": "secret-guard"
+  }
+}

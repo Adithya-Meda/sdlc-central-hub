@@ -60,6 +60,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: app
+          fetch-depth: 0
 
       - name: Checkout central platform repository
         uses: actions/checkout@v4
@@ -83,6 +84,14 @@ jobs:
           python platform/scripts/load_config.py \
             --repo-root app \
             --policy-path platform/policy/central-policy.yml
+
+      - name: Verify plan.md synchronization on PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          git -C app fetch origin "${{ github.base_ref }}" --depth=20 || true
+          python platform/scripts/verify_plan_sync.py \
+            --repo-root app \
+            --base-ref "origin/${{ github.base_ref }}"
 
       - name: Extract service matrix
         id: services

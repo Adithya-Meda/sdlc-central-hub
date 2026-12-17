@@ -1,0 +1,17 @@
+{
+  "id": "13-sequential-feature-branch",
+  "kind": "branch_routing",
+  "input": {
+    "config_yaml": "version: 1\nbranching:\n  default_branch: main\n  rules:\n    feature:\n      branch: 'feature_v1.0.{next_patch}'\n      target_base: auto\n",
+    "work_type": "feature",
+    "issue_id": 23,
+    "title": "Lookup",
+    "existing_branches": ["main", "feature_v1.0.0", "feature_v1.0.1"]
+  },
+  "expected": {
+    "branch_spec": {
+      "branch": "feature_v1.0.2",
+      "target_base": "main"
+    }
+  }
+}

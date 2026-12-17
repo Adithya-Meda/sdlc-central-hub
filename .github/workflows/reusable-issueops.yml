@@ -40,6 +40,7 @@ jobs:
   dispatch-command:
     if: >
       github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.comment.body, '/intent') ||
       startsWith(github.event.comment.body, '/research') ||
       startsWith(github.event.comment.body, '/design') ||
       startsWith(github.event.comment.body, '/approve') ||
@@ -47,16 +48,26 @@ jobs:
       startsWith(github.event.comment.body, '/test') ||
       startsWith(github.event.comment.body, '/docs') ||
       startsWith(github.event.comment.body, '/fix-comments') ||
+      startsWith(github.event.comment.body, '/babysit') ||
       startsWith(github.event.comment.body, '/heal') ||
       startsWith(github.event.comment.body, '/promote') ||
       startsWith(github.event.comment.body, '/pause-ai') ||
       startsWith(github.event.comment.body, '/resume-ai')
     runs-on: ubuntu-latest
     steps:
+      - name: Mint optional GitHub App token
+        id: app_token
+        if: (secrets.APP_ID != '' || vars.APP_ID != '') && secrets.APP_PRIVATE_KEY != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.APP_ID || vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
       - name: Checkout application repository
         uses: actions/checkout@v4
         with:
           path: app
+          token: ${{ steps.app_token.outputs.token || github.token }}
           fetch-depth: 0
 
       - name: Checkout central platform repository
@@ -129,7 +140,7 @@ jobs:
           if [ "$CMD" = "/implement" ]; then
             CAN_OPEN_PR="true"
             CAN_COMMIT="true"
-          elif [ "$IS_PR" = "true" ] && [[ "$CMD" =~ ^(/test|/docs|/fix-comments|/heal)$ ]]; then
+          elif [ "$IS_PR" = "true" ] && [[ "$CMD" =~ ^(/test|/docs|/fix-comments|/babysit|/heal)$ ]]; then
             CAN_COMMIT="true"
           fi
 
@@ -164,7 +175,7 @@ jobs:
       - name: Handle /promote upstream PR hop
         if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
           SRC_BRANCH: ${{ steps.branch.outputs.base }}
         run: |
           PROMO=$(python platform/scripts/load_config.py \
@@ -200,6 +211,7 @@ jobs:
           GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
           COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
+          SDLC_HOOK_LOG: ../sdlc-hooks.jsonl
           GATE_ACTOR: ${{ github.actor }}
           GATE_ASSOCIATION: ${{ github.event.comment.author_association || 'MAINTAINER' }}
           COMMAND_BODY: ${{ github.event.comment.body || inputs.command }}
@@ -220,7 +232,7 @@ jobs:
       - name: Commit changes and open PR respecting Branch Rulesets
         if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_promote == 'false'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
           BRANCH: ${{ steps.branch.outputs.branch }}
           BASE: ${{ steps.branch.outputs.base }}
           ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
@@ -257,3 +269,4 @@ jobs:
           if [ -f ../sdlc-agent-output.md ]; then
             gh issue comment "$ISSUE_NUM" --repo "${{ github.repository }}" --body-file ../sdlc-agent-output.md || true
           fi
+          python ../platform/scripts/sdlc_metrics.py --repo-root . --hook-log ../sdlc-hooks.jsonl --otel-out ../sdlc-otel.jsonl >> "$GITHUB_STEP_SUMMARY" || true

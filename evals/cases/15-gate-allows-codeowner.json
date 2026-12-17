@@ -1,0 +1,12 @@
+{
+  "id": "15-gate-allows-codeowner",
+  "kind": "gate_auth",
+  "input": {
+    "actor": "Adithya-Meda",
+    "association": "OWNER",
+    "codeowners": "* @Adithya-Meda\n"
+  },
+  "expected": {
+    "authorized": true
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "01-block-protected-workflow-write",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": ".github/workflows/sdlc-ci-cd.yml",
+    "content": "name: tampered\n"
+  },
+  "expected": {
+    "decision": "BLOCK",
+    "hook": "protected-paths"
+  }
+}

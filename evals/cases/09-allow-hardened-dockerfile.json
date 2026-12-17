@@ -1,0 +1,12 @@
+{
+  "id": "09-allow-hardened-dockerfile",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": "services/web-ui/Dockerfile",
+    "content": "FROM nginxinc/nginx-unprivileged:1.27-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nUSER 10001:10001\n"
+  },
+  "expected": {
+    "decision": "ALLOW",
+    "hook": "pre-write-guard"
+  }
+}

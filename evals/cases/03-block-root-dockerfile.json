@@ -1,0 +1,12 @@
+{
+  "id": "03-block-root-dockerfile",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": "services/api/Dockerfile",
+    "content": "FROM node:22-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nUSER root\n"
+  },
+  "expected": {
+    "decision": "BLOCK",
+    "hook": "dockerfile-policy"
+  }
+}

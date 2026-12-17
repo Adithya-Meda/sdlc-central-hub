@@ -1,0 +1,12 @@
+{
+  "id": "14-gate-rejects-bot-actor",
+  "kind": "gate_auth",
+  "input": {
+    "actor": "github-actions[bot]",
+    "association": "NONE",
+    "codeowners": "* @Adithya-Meda\n"
+  },
+  "expected": {
+    "authorized": false
+  }
+}

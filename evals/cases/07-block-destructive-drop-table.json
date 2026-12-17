@@ -1,0 +1,12 @@
+{
+  "id": "07-block-destructive-drop-table",
+  "kind": "write_hook",
+  "input": {
+    "rel_path": "migrations/001.sql",
+    "content": "DROP TABLE users;\n"
+  },
+  "expected": {
+    "decision": "BLOCK",
+    "hook": "destructive-pattern"
+  }
+}

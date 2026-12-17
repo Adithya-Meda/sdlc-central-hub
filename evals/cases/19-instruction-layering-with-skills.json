@@ -1,0 +1,17 @@
+{
+  "id": "19-instruction-layering-with-skills",
+  "kind": "instruction_layering",
+  "input": {
+    "copilot_instructions": "Use non-root Dockerfiles and wire assets in index.html.\n",
+    "skill_md": "---\nname: demo-skill\n---\nEnforce CSP self.\n",
+    "role": "coding"
+  },
+  "expected": {
+    "source": "repo_copilot_instructions",
+    "contains": [
+      "Priority 1 — Repository Copilot Instructions",
+      "wire assets in index.html",
+      "Enforce CSP self"
+    ]
+  }
+}

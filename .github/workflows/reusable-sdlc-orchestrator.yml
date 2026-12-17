@@ -12,6 +12,9 @@ on:
       approve_production:
         type: boolean
         default: false
+      rehearse_staging_rollback:
+        type: boolean
+        default: false
     secrets:
       SONAR_TOKEN:
         required: false
@@ -66,6 +69,7 @@ jobs:
       platform_repo: ${{ inputs.platform_repo }}
       platform_ref: ${{ inputs.platform_ref }}
       approve_production: ${{ inputs.approve_production }}
+      rehearse_staging_rollback: ${{ inputs.rehearse_staging_rollback }}
     secrets:
       AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
       KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}

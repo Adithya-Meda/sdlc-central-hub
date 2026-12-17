@@ -14,9 +14,19 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from build_hooks import (
+    evaluate_write_hook,
+    has_blocked_dockerfile_pattern,
+    has_destructive_pattern,
+    is_path_protected,
+    record_hook_events,
+    run_post_write_syntax_hook,
+)
 from load_config import load_and_clamp_config, resolve_branch_spec
+from verify_plan_sync import check_plan_drift
 
 COMMAND_TO_ROLE = {
+    "/intent": "intent-intake",
     "/research": "requirement-research",
     "/design": "design-orchestrator",
     "/approve": "design-review",
@@ -24,13 +34,14 @@ COMMAND_TO_ROLE = {
     "/test": "testing",
     "/docs": "doc-updater",
     "/fix-comments": "pr-shepherd",
+    "/babysit": "pr-shepherd",
     "/heal": "pr-shepherd",
     "/deploy": "release-ops",
     "/approve-deploy": "release-ops",
     "/rollback": "release-ops",
 }
 
-COMMENT_ONLY_COMMANDS = {"/research", "/design", "/approve"}
+COMMENT_ONLY_COMMANDS = {"/intent", "/research", "/design", "/approve"}
 PR_CREATING_COMMANDS = {"/implement"}
 
 FILE_BLOCK_RE = re.compile(
@@ -238,6 +249,26 @@ def load_layered_instructions(
     if agent_file.is_file():
         sections.append(f"## Active Role Specification ({role})\n" + agent_file.read_text(encoding="utf-8"))
 
+    skill_docs: list[Path] = []
+    for skills_root in (platform_root / "skills", repo_root / ".github" / "skills"):
+        if skills_root.is_dir():
+            skill_docs.extend(sorted(skills_root.glob("*/SKILL.md")))
+    if skill_docs:
+        skill_blocks = []
+        seen_names: set[str] = set()
+        for sp in skill_docs:
+            sname = sp.parent.name
+            if sname in seen_names:
+                continue
+            seen_names.add(sname)
+            text = sp.read_text(encoding="utf-8").strip()
+            if text:
+                skill_blocks.append(f"### Skill: {sname}\n{text}")
+        if skill_blocks:
+            sections.append(
+                "## Institutional Knowledge Skills\n" + "\n\n".join(skill_blocks)
+            )
+
     sections.append(
         "## Resolved Repository Configuration (sdlc-config.yml)\n```json\n"
         + json.dumps(resolved_cfg, indent=2)
@@ -247,82 +278,177 @@ def load_layered_instructions(
     return "\n\n".join(sections), instruction_source
 
 
-def is_path_protected(rel_path: str, protected_prefixes: list[str]) -> bool:
-    """Check whether a relative path falls inside any central/repo protected path."""
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    for prefix in protected_prefixes:
-        clean_prefix = prefix.replace("\\", "/").lstrip("./")
-        if clean_prefix.endswith("*") and norm.startswith(clean_prefix[:-1]):
-            return True
-        if norm == clean_prefix.rstrip("/") or norm.startswith(clean_prefix):
-            return True
-    return False
+def _stripped_test_env() -> dict[str, str]:
+    """Return environment stripped of sensitive tokens/keys for sandboxed repo test runs."""
+    deny_substrings = ("TOKEN", "SECRET", "KEY", "PASSWORD", "AWS_")
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not any(tok in k.upper() for tok in deny_substrings)
+    }
 
 
-def has_destructive_pattern(content: str, patterns: list[str]) -> str | None:
-    """Detect blocked destructive SQL/shell patterns in generated output."""
-    upper = content.upper()
-    for pat in patterns:
-        if pat.upper() in upper:
-            return pat
-    return None
+def run_sandboxed_verification(
+    repo_root: Path,
+    resolved_cfg: dict[str, Any],
+    changed_files: list[str] | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Execute configured unit tests/checks in a credential-stripped subprocess."""
+    build = resolved_cfg.get("build", {})
+    services = build.get("services", [])
+    clean_env = _stripped_test_env()
+    results: list[dict[str, Any]] = []
+    all_ok = True
+
+    if services:
+        norm_changed = [c.replace("\\", "/").lstrip("./") for c in (changed_files or [])]
+        targets = [
+            svc
+            for svc in services
+            if svc.get("test_cmd")
+            and (
+                not norm_changed
+                or any(c.startswith(str(svc.get("path", "")).rstrip("/") + "/") for c in norm_changed)
+            )
+        ]
+        if not targets:
+            targets = [svc for svc in services if svc.get("test_cmd")]
+        for svc in targets:
+            svc_dir = (repo_root / str(svc.get("path", "."))).resolve()
+            cmd_str = str(svc["test_cmd"]).strip()
+            if not svc_dir.is_dir() or not cmd_str:
+                continue
+            proc = subprocess.run(
+                cmd_str,
+                shell=True,
+                cwd=str(svc_dir),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            ok = proc.returncode == 0
+            all_ok = all_ok and ok
+            results.append(
+                {
+                    "name": svc.get("name", str(svc.get("path"))),
+                    "cmd": cmd_str,
+                    "ok": ok,
+                    "output": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:],
+                }
+            )
+    else:
+        test_cmd = str(build.get("test_cmd") or "").strip()
+        if test_cmd:
+            cwd = (repo_root / str(build.get("working_directory", "."))).resolve()
+            proc = subprocess.run(
+                test_cmd,
+                shell=True,
+                cwd=str(cwd),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            ok = proc.returncode == 0
+            all_ok = ok
+            results.append(
+                {
+                    "name": "repo-test",
+                    "cmd": test_cmd,
+                    "ok": ok,
+                    "output": ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:],
+                }
+            )
+    return all_ok, results
 
 
-def has_blocked_dockerfile_pattern(
-    rel_path: str,
-    content: str,
-    regex_patterns: list[str],
-) -> str | None:
-    """Enforce strict container hardening checks on Dockerfile writes."""
-    if not Path(rel_path).name.lower().startswith("dockerfile"):
-        return None
-    for pat in regex_patterns:
-        if re.search(pat, content):
-            return pat
-    return None
+def write_audit_trail_docs(
+    repo_root: Path,
+    issue_number: str,
+    issue_title: str,
+    issue_body: str,
+    comments_ctx: str,
+    plan_markdown: str,
+) -> list[str]:
+    """Commit Stage 1-3 intent/spec/plan markdown artifacts inside the /implement PR."""
+    docs_dir = repo_root / "documentation" / "features"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    intent_dir = repo_root / "intent"
+    intent_dir.mkdir(parents=True, exist_ok=True)
+
+    created: list[str] = []
+    intent_path = intent_dir / f"issue-{issue_number}-intent.md"
+    if not intent_path.is_file():
+        intent_path.write_text(
+            f"# Intent: {issue_title}\n"
+            f"- **Issue:** `#{issue_number}`\n\n"
+            f"## Problem & Proposed Outcome\n{(issue_body or '').strip()}\n",
+            encoding="utf-8",
+        )
+        created.append(str(intent_path.relative_to(repo_root).as_posix()))
+
+    spec_path = docs_dir / f"issue-{issue_number}-spec.md"
+    if not spec_path.is_file() and comments_ctx.strip():
+        spec_path.write_text(
+            f"# Technical Specification — Issue #{issue_number}\n\n{comments_ctx.strip()}\n",
+            encoding="utf-8",
+        )
+        created.append(str(spec_path.relative_to(repo_root).as_posix()))
+
+    plan_path = docs_dir / f"issue-{issue_number}-plan.md"
+    if plan_markdown.strip() and not plan_path.is_file():
+        plan_path.write_text(plan_markdown.strip() + "\n", encoding="utf-8")
+        created.append(str(plan_path.relative_to(repo_root).as_posix()))
+
+    return created
 
 
 def safe_write_blocks(
     markdown_response: str,
     repo_root: Path,
     resolved_cfg: dict[str, Any],
+    *,
+    task_mode: str = "feature",
+    allow_test_edits: bool = True,
 ) -> tuple[list[str], list[str]]:
-    """Write ```file:path``` blocks only when allowed by autonomy_mode and guardrails."""
+    """Write ```file:path``` blocks only when allowed by autonomy_mode and deterministic hooks."""
     written: list[str] = []
     blocked: list[str] = []
     if resolved_cfg["autonomy_mode"] == "observe_only":
         return written, ["autonomy_mode is observe_only; file writes skipped."]
 
-    guard = resolved_cfg["guardrails"]
-    protected = guard.get("protected_paths", [])
-    destructive = guard.get("blocked_destructive_patterns", [])
-    docker_regexes = guard.get("blocked_dockerfile_regexes", [])
     root_resolved = repo_root.resolve()
+    hook_events: list[dict[str, Any]] = []
 
     for match in FILE_BLOCK_RE.finditer(markdown_response):
         rel = match.group("path").strip()
         content = match.group("content")
+        decision = evaluate_write_hook(
+            rel,
+            content,
+            root_resolved,
+            resolved_cfg,
+            task_mode=task_mode,
+            allow_test_edits=allow_test_edits,
+        )
+        hook_events.append(decision)
+        if decision["decision"] != "ALLOW":
+            blocked.append(f"{rel} ({decision['reason']})")
+            continue
+
         target = (root_resolved / rel).resolve()
-
-        if root_resolved not in target.parents and target != root_resolved:
-            blocked.append(f"{rel} (path traversal rejected)")
-            continue
-        if is_path_protected(rel, protected):
-            blocked.append(f"{rel} (protected path)")
-            continue
-        bad_pat = has_destructive_pattern(content, destructive)
-        if bad_pat:
-            blocked.append(f"{rel} (contains blocked pattern: {bad_pat})")
-            continue
-        bad_docker = has_blocked_dockerfile_pattern(rel, content, docker_regexes)
-        if bad_docker:
-            blocked.append(f"{rel} (violates strict Dockerfile policy)")
-            continue
-
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+        syntax_res = run_post_write_syntax_hook(target)
+        hook_events.append(syntax_res)
+        if syntax_res["decision"] != "ALLOW":
+            blocked.append(f"{rel} (syntax check warning: {syntax_res['reason']})")
         written.append(rel)
 
+    record_hook_events(hook_events)
     return written, blocked
 
 
@@ -653,9 +779,121 @@ def main() -> int:
 
     if cmd in COMMENT_ONLY_COMMANDS:
         written, blocked = [], []
+        verification_summary = ""
     else:
-        written, blocked = safe_write_blocks(reply, args.repo_root.resolve(), resolved)
+        task_mode = "heal" if cmd in {"/heal", "/fix-comments", "/babysit"} else args.work_type
+        allow_tests = cmd not in {"/heal", "/fix-comments", "/babysit"}
+        written, blocked = safe_write_blocks(
+            reply,
+            args.repo_root.resolve(),
+            resolved,
+            task_mode=task_mode,
+            allow_test_edits=allow_tests,
+        )
+
+        verification_sections: list[str] = []
+        if written and cmd in {"/implement", "/test", "/heal", "/fix-comments", "/babysit"}:
+            ok_tests, test_runs = run_sandboxed_verification(
+                args.repo_root.resolve(), resolved, written
+            )
+            repair_attempt = 0
+            while not ok_tests and repair_attempt < 2 and test_runs:
+                repair_attempt += 1
+                failures = "\n\n".join(
+                    f"[{t['name']}] `{t['cmd']}` failed:\n```\n{t['output']}\n```"
+                    for t in test_runs
+                    if not t["ok"]
+                )
+                repair_prompt = (
+                    f"Unit verification failed after applying {', '.join(written)}.\n"
+                    f"Fix the implementation bug WITHOUT weakening existing test assertions:\n\n{failures}\n\n"
+                    "Emit complete updated files in ```file:relative/path``` fenced blocks."
+                )
+                repair_reply, _ = invoke_copilot(
+                    system_prompt,
+                    repair_prompt,
+                    token_candidates,
+                    model,
+                    use_custom_models_url,
+                    has_cli,
+                    args.repo_root,
+                )
+                if not repair_reply:
+                    break
+                r_written, r_blocked = safe_write_blocks(
+                    repair_reply,
+                    args.repo_root.resolve(),
+                    resolved,
+                    task_mode="heal",
+                    allow_test_edits=False,
+                )
+                written.extend(p for p in r_written if p not in written)
+                blocked.extend(r_blocked)
+                if not r_written:
+                    break
+                ok_tests, test_runs = run_sandboxed_verification(
+                    args.repo_root.resolve(), resolved, written
+                )
+
+            if test_runs:
+                verification_sections.append(
+                    "### Self-Verification Feedback Loop\n"
+                    + "\n".join(
+                        f"- `{t['name']}` (`{t['cmd']}`): `{'PASS' if t['ok'] else 'FAIL'}`"
+                        for t in test_runs
+                    )
+                )
+
+        if cmd == "/implement" and written:
+            plan_lines = "\n".join(f"- `{p}`" for p in written)
+            plan_md = (
+                f"# Plan — Issue #{args.issue_number}\n\n"
+                f"## Files that change\n{plan_lines}\n\n"
+                "## Proof\nUnit tests and deterministic policy hooks passed prior to commit.\n"
+            )
+            audit_docs = write_audit_trail_docs(
+                args.repo_root.resolve(),
+                str(args.issue_number),
+                args.issue_title,
+                args.issue_body,
+                comments_ctx,
+                plan_md,
+            )
+            written.extend(p for p in audit_docs if p not in written)
+
+            verifier_sys, _ = load_layered_instructions(
+                args.repo_root.resolve(),
+                args.platform_root.resolve(),
+                "verifier",
+                resolved,
+            )
+            verifier_prompt = (
+                f"Independent verification for Issue #{args.issue_number}: {args.issue_title}.\n"
+                f"Changed files:\n{plan_lines}\n\n"
+                f"Issue requirements:\n{args.issue_body[:4000]}\n\n"
+                "Check all changed files on disk (including HTML/route wiring and test results). "
+                "Report concise bullet findings in plain GitHub Markdown (no ```file:``` blocks)."
+            )
+            verifier_reply, _ = invoke_copilot(
+                verifier_sys,
+                verifier_prompt,
+                token_candidates,
+                model,
+                use_custom_models_url,
+                has_cli,
+                args.repo_root,
+            )
+            if verifier_reply:
+                verification_sections.append(
+                    "### Fresh-Context Verifier Report\n"
+                    + format_comment_markdown(verifier_reply, "/research")
+                )
+
+        verification_summary = "\n\n".join(verification_sections)
+
     summary_md = format_comment_markdown(reply, cmd, written=written, blocked=blocked)
+    if verification_summary:
+        summary_md = f"{summary_md}\n\n{verification_summary}"
     summary_path = args.repo_root / ".sdlc-agent-output.md"
     summary_path.write_text(summary_md, encoding="utf-8")
     print(

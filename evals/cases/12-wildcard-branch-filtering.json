@@ -1,0 +1,11 @@
+{
+  "id": "12-wildcard-branch-filtering",
+  "kind": "branch_routing",
+  "input": {
+    "config_yaml": "version: 1\nbranching:\n  watched_branch_patterns: ['de/*', '!de/wip-*']\n",
+    "branch_check": "de/wip-draft"
+  },
+  "expected": {
+    "watched": false
+  }
+}

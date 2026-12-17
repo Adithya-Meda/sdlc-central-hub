@@ -1,0 +1,12 @@
+{
+  "id": "11-clamp-excess-heal-attempts",
+  "kind": "config_clamp",
+  "input": {
+    "config_yaml": "version: 1\nguardrails:\n  max_heal_attempts: 99\n"
+  },
+  "expected": {
+    "checks": {
+      "max_heal_attempts": 3
+    }
+  }
+}

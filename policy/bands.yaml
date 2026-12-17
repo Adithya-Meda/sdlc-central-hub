@@ -1,0 +1,43 @@
+version: 1
+baseline: rolling_30d
+rules: western_electric
+
+metrics:
+  ci_failure_rate:
+    direction: higher_is_worse
+    min_floor_stddev: 0.05
+    tiers:
+      1sigma:
+        action: log
+      2sigma:
+        action: diagnose
+        routes: [issue_comment]
+      3sigma:
+        action: propose
+        routes: [intent_issue, pull_request]
+
+  post_deploy_5xx_rate:
+    direction: higher_is_worse
+    min_floor_stddev: 0.01
+    tiers:
+      1sigma:
+        action: log
+      2sigma:
+        action: diagnose
+        routes: [incident_triage]
+      3sigma:
+        action: propose
+        routes: [runbook:rollback-staging, intent_issue, pull_request]
+
+  pr_cycle_time_hours:
+    direction: higher_is_worse
+    min_floor_stddev: 1.0
+    tiers:
+      1sigma:
+        action: log
+      2sigma:
+        action: diagnose
+        routes: [metrics_report]
+      3sigma:
+        action: propose
+        routes: [intent_issue]
