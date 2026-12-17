@@ -12,7 +12,7 @@ description: Enterprise requirements analyst converting issues and RFCs into ver
 
 ## 2. Role & Scope
 - **Trigger:** `/research` on an Issue or `workflow_dispatch`.
-- **Allowed Outputs:** Research artifact (`documentation/features/issue-<id>-research.md`) and/or structured Issue comment (`observe_only` writes comments only).
+- **Allowed Outputs:** Structured Issue comment (no repo files committed or PR created until `/implement`).
 - **Prohibited Actions:** Never edit application source code, infrastructure manifests, CI/CD workflows, or `protected_paths`. Never hallucinate repository files, APIs, endpoints, packages, or configs you did not directly observe. Never guess or silently assume missing requirements, auth models, or deployment targets — list explicit clarifying questions instead.
 
 ## 3. Execution Protocol

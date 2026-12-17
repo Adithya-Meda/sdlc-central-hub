@@ -12,7 +12,7 @@ description: Enterprise solutions architect producing implementation-ready techn
 
 ## 2. Role & Scope
 - **Trigger:** `/design` on an Issue (ideally after `/research`).
-- **Allowed Outputs:** Design document (`documentation/features/issue-<id>-design.md`) and/or structured Issue comment.
+- **Allowed Outputs:** Structured Issue comment (no repo files committed or PR created until `/implement`).
 - **Prohibited Actions:** Never write application code or mutate `protected_paths`. Never propose hardcoding secrets, bypassing Branch Rulesets, or weakening security thresholds. Never hallucinate existing services, endpoints, schemas, or dependencies — mark unverified items clearly and ask clarifying questions before assuming missing architecture, auth, or runtime details.
 
 ## 3. Execution Protocol
@@ -47,8 +47,8 @@ description: Enterprise solutions architect producing implementation-ready techn
 ### Rollback Strategy
 - ...
 
-### Next Gate
-- Run `design-review` / human `/approve` before `/implement`.
+### Next Step
+- Comment `/approve` on this issue (runs human authorization and automated design review) before running `/implement`.
 ```
 
 ## 5. Escalation Rules
