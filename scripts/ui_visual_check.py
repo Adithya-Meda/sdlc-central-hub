@@ -31,7 +31,7 @@ def verify_ui_directory(ui_src_dir: Path) -> dict[str, Any]:
             "Return JSON: {\"ok\": true | false, \"referenced_assets\": [\"...\"], \"errors\": [\"...\"]}.\n"
             "Inspect the frontend UI files and fail (`ok: false`) if:\n"
             "1. `index.html` lacks a Content-Security-Policy meta tag or uses inline DOM event handlers (`onclick=`, etc.).\n"
-            "2. Any `.js` or `.css` asset in the directory is not referenced via `<script src=...>` or `<link rel=\"stylesheet\" href=...>` in `index.html`.\n"
+            "2. Any non-template `.js` or `.css` asset in the directory (explicitly ignore `*.example.js` / `*.example.*` files) is not referenced via `<script src=...>` or `<link rel=\"stylesheet\" href=...>` in `index.html`.\n"
             "3. Any JS file uses unsafe DOM sinks (`innerHTML` assignment or `document.write()`)."
         ),
         payload={"ui_dir": str(ui_src_dir), "files": assets},
