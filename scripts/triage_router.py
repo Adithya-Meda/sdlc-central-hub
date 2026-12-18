@@ -98,7 +98,7 @@ def classify_failure_with_ai(
             "heal_attempts_used": heal_attempts_used,
             "max_heal_attempts": max_heal_attempts,
             "findings": (findings or [])[:30],
-            "signal_summary": signal_summary[:12000],
+            "signal_summary": signal_summary[-12000:],
         },
         required_keys=("scenario_id", "action", "root_cause", "escalation_message"),
         repo_root=repo_root,

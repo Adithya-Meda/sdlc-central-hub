@@ -50,6 +50,12 @@ jobs:
       - name: Install PyYAML
         run: python -m pip install --quiet pyyaml
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: npm install -g @github/copilot
+
       - name: Evaluate rolling control bands via Copilot AI (1sigma/2sigma/3sigma)
         id: bands
         env:
