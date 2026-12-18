@@ -1,0 +1,218 @@
+name: Reusable 24/7 Autonomous Triage and Self-Heal Loop
+
+on:
+  workflow_call:
+    inputs:
+      failed_run_id:
+        type: string
+        default: ""
+      head_branch:
+        type: string
+        default: ""
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+    secrets:
+      COPILOT_GITHUB_TOKEN:
+        required: false
+      GH_MODELS_TOKEN:
+        required: false
+      SLACK_BOT_TOKEN:
+        required: false
+      ALERT_WEBHOOK_URL:
+        required: false
+      PLATFORM_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+  models: read
+
+jobs:
+  autonomous-triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --quiet pyyaml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: npm install -g @github/copilot
+
+      - name: Collect failed logs, findings-summary, and PR state
+        id: ctx
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.failed_run_id || github.event.workflow_run.id || '' }}
+          HEAD_BRANCH: ${{ inputs.head_branch || github.event.workflow_run.head_branch || github.ref_name }}
+        run: |
+          PR_NUM=$(gh pr list --repo "${{ github.repository }}" --head "$HEAD_BRANCH" --state open --json number --jq '.[0].number' || echo "")
+          LABELS=""
+          if [ -n "$PR_NUM" ]; then
+            LABELS=$(gh pr view "$PR_NUM" --repo "${{ github.repository }}" --json labels --jq '[.labels[].name] | join(",")' || echo "")
+          fi
+          if [[ ",$LABELS," == *",ai-paused,"* ]]; then
+            echo "paused=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "paused=false" >> "$GITHUB_OUTPUT"
+
+          HEAL_USED=0
+          for n in 1 2 3; do
+            if [[ ",$LABELS," == *",ai-heal-${n},"* ]]; then
+              HEAL_USED=$n
+            fi
+          done
+          echo "heal_used=$HEAL_USED" >> "$GITHUB_OUTPUT"
+          echo "pr_num=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "head_branch=$HEAD_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$RUN_ID" ]; then
+            gh run view "$RUN_ID" --repo "${{ github.repository }}" --log-failed > failed-signal.log 2>&1 || true
+            gh run download "$RUN_ID" --repo "${{ github.repository }}" -n findings-summary -D raw-findings || true
+          fi
+          if [ ! -s failed-signal.log ]; then
+            echo "Workflow failure triggered on branch ${HEAD_BRANCH} (run ${RUN_ID})." > failed-signal.log
+          fi
+
+      - name: Run Copilot AI Scenario Router (triage-playbooks.yml)
+        if: steps.ctx.outputs.paused == 'false'
+        id: route
+        env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN || '' }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL || '' }}
+          HEAL_USED: ${{ steps.ctx.outputs.heal_used }}
+          RUN_ID: ${{ steps.ctx.outputs.run_id }}
+        run: |
+          FINDINGS_ARG=""
+          if [ -f raw-findings/findings-summary.json ]; then
+            FINDINGS_ARG="--findings-file raw-findings/findings-summary.json"
+          fi
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${RUN_ID}"
+          PYTHONPATH="platform/scripts" python platform/scripts/triage_router.py \
+            --repo-root app \
+            --platform-root platform \
+            --signal-file failed-signal.log \
+            $FINDINGS_ARG \
+            --heal-attempts "$HEAL_USED" \
+            --workflow-url "$RUN_URL" \
+            --send-alerts \
+            --output triage-decision.json
+          ACTION=$(python -c "import json; print(json.load(open('triage-decision.json'))['action'])")
+          SCENARIO=$(python -c "import json; print(json.load(open('triage-decision.json'))['scenario_id'])")
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
+          echo "scenario=$SCENARIO" >> "$GITHUB_OUTPUT"
+
+      - name: Execute auto_fix_loop via Copilot /heal agent
+        if: steps.ctx.outputs.paused == 'false' && steps.route.outputs.action == 'auto_fix_loop'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
+          HEAD_BRANCH: ${{ steps.ctx.outputs.head_branch }}
+          PR_NUM: ${{ steps.ctx.outputs.pr_num }}
+          HEAL_USED: ${{ steps.ctx.outputs.heal_used }}
+        run: |
+          NEXT_HEAL=$((HEAL_USED + 1))
+          WORK_BRANCH="$HEAD_BRANCH"
+          if [ "$HEAD_BRANCH" = "main" ] || [ "$HEAD_BRANCH" = "master" ]; then
+            WORK_BRANCH="fix/autonomous-heal-$(date -u +%Y%m%d-%H%M%S)"
+            git -C app checkout -B "$WORK_BRANCH" "origin/${HEAD_BRANCH}"
+          else
+            git -C app fetch origin "$HEAD_BRANCH"
+            git -C app checkout -B "$HEAD_BRANCH" "origin/${HEAD_BRANCH}"
+          fi
+
+          DIAG=$(python -c "import json; d=json.load(open('triage-decision.json')); print(d['root_cause'] + '\n' + d.get('fix_instructions',''))")
+          SIGNAL=$(tail -c 6000 failed-signal.log)
+          ISSUE_TITLE="Autonomous triage heal (${{ steps.route.outputs.scenario }})" \
+          ISSUE_BODY="Root Cause: ${DIAG}\n\nLogs:\n${SIGNAL}" \
+          PYTHONPATH="platform/scripts" python platform/scripts/agent_slash_runner.py \
+            --repo-root app \
+            --platform-root platform \
+            --command "/heal" \
+            --issue-number "${PR_NUM:-0}"
+
+          cd app
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "fix(sdlc): autonomous heal attempt ${NEXT_HEAL} (${{ steps.route.outputs.scenario }})"
+              git push -u origin "$WORK_BRANCH"
+              if [ -n "$PR_NUM" ]; then
+                gh pr edit "$PR_NUM" --repo "${{ github.repository }}" --add-label "ai-heal-${NEXT_HEAL}" || true
+                gh pr comment "$PR_NUM" --repo "${{ github.repository }}" --body-file .sdlc-agent-output.md || true
+              else
+                gh pr create --repo "${{ github.repository }}" --head "$WORK_BRANCH" --base "$HEAD_BRANCH" \
+                  --title "fix(sdlc): autonomous fix for ${{ steps.route.outputs.scenario }}" \
+                  --body-file .sdlc-agent-output.md || true
+              fi
+            fi
+          fi
+
+      - name: Execute rerun_workflow for transient CI/infra glitches
+        if: steps.ctx.outputs.paused == 'false' && steps.route.outputs.action == 'rerun_workflow' && steps.ctx.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run rerun "${{ steps.ctx.outputs.run_id }}" --repo "${{ github.repository }}" --failed || true
+
+      - name: Escalate non-code/infra/secret/exhausted issues to target team
+        if: steps.ctx.outputs.paused == 'false' && (steps.route.outputs.action == 'escalate_only' || steps.route.outputs.action == 'rollback_and_escalate')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUM: ${{ steps.ctx.outputs.pr_num }}
+          ACTION: ${{ steps.route.outputs.action }}
+          SCENARIO: ${{ steps.route.outputs.scenario }}
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          d = json.loads(pathlib.Path("triage-decision.json").read_text(encoding="utf-8"))
+          md = d.get("escalation_markdown") or (d.get("alerts") or {}).get("markdown") or d["escalation_message"]
+          pathlib.Path("escalation.md").write_text(md, encoding="utf-8")
+          pathlib.Path("labels.txt").write_text(",".join(d.get("apply_labels") or []), encoding="utf-8")
+          PY
+          LABELS=$(cat labels.txt)
+          if [ -n "$PR_NUM" ]; then
+            if [ -n "$LABELS" ]; then
+              gh pr edit "$PR_NUM" --repo "${{ github.repository }}" --add-label "$LABELS" || true
+            fi
+            gh pr comment "$PR_NUM" --repo "${{ github.repository }}" --body-file escalation.md || true
+          fi
+          gh issue create --repo "${{ github.repository }}" \
+            --title "alert(triage): ${SCENARIO} escalation" \
+            --body-file escalation.md || true
+          if [ "$ACTION" = "rollback_and_escalate" ]; then
+            gh workflow run sdlc-ci-cd.yml --repo "${{ github.repository }}" -f rehearse_staging_rollback=true || true
+          fi

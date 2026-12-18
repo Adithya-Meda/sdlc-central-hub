@@ -1,12 +1,10 @@
-"""Deterministic statistical control-band detector for Closed-Loop Maintain (Stage 6)."""
+"""Copilot AI-powered Stage 6 control-band anomaly detector for Closed-Loop Maintain."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,16 +14,7 @@ from typing import Any
 
 import yaml
 
-
-def compute_baseline_stats(series: list[float]) -> tuple[float, float]:
-    """Return (mean, stddev) for a numeric baseline series."""
-    if not series:
-        return 0.0, 0.0
-    mean = sum(series) / len(series)
-    if len(series) < 2:
-        return mean, 0.0
-    variance = sum((x - mean) ** 2 for x in series) / len(series)
-    return mean, math.sqrt(variance)
+from ai_check_runner import run_copilot_json_check
 
 
 def evaluate_western_electric(
@@ -34,52 +23,38 @@ def evaluate_western_electric(
     higher_is_worse: bool = True,
     min_floor_stddev: float = 0.01,
 ) -> dict[str, Any]:
-    """Evaluate the latest observation against 1sigma/2sigma/3sigma Western Electric bands."""
-    if len(series) < 4:
-        latest = series[-1] if series else 0.0
-        return {
-            "status": "insufficient_history",
-            "tier": "normal",
-            "latest": latest,
-            "mean": latest,
-            "stddev": 0.0,
-            "z_score": 0.0,
-            "rule": "fewer than 4 baseline observations",
-        }
-
-    baseline = series[:-1]
-    latest = series[-1]
-    mean, stddev = compute_baseline_stats(baseline)
-    effective_sd = max(stddev, min_floor_stddev)
-    z = (latest - mean) / effective_sd if higher_is_worse else (mean - latest) / effective_sd
-
-    recent_z = [
-        ((val - mean) / effective_sd if higher_is_worse else (mean - val) / effective_sd)
-        for val in series[-5:]
-    ]
-
-    if z >= 3.0:
-        tier, rule = "3sigma", "single point >= 3sigma above baseline"
-    elif z >= 2.0 or (len(recent_z) >= 3 and sum(1 for v in recent_z[-3:] if v >= 2.0) >= 2):
-        tier, rule = "2sigma", "breach >= 2sigma (or 2 of 3 >= 2sigma)"
-    elif z >= 1.0 or (len(recent_z) >= 5 and sum(1 for v in recent_z[-5:] if v >= 1.0) >= 4):
-        tier, rule = "1sigma", "drift >= 1sigma (or 4 of 5 >= 1sigma)"
-    else:
-        tier, rule = "normal", "within normal control band"
-
+    """Use Copilot AI to classify a telemetry series into normal/1sigma/2sigma/3sigma tiers."""
+    verdict = run_copilot_json_check(
+        check_name="control-band-anomaly",
+        instructions=(
+            "Return JSON: {\"status\": \"healthy\"|\"breach\"|\"insufficient_history\", "
+            "\"tier\": \"normal\"|\"1sigma\"|\"2sigma\"|\"3sigma\", \"rule\": \"<short rule>\", \"summary\": \"<short explanation>\"}.\n"
+            "Evaluate the latest value in `series` against the preceding baseline observations using Western Electric control-band principles "
+            "(`3sigma` for severe spike/breach, `2sigma` for moderate breach or 2 of 3 beyond 2sigma, `1sigma` for sustained drift, `normal` otherwise, "
+            "respecting `higher_is_worse` and `min_floor_stddev`). If fewer than 4 points, return status=`insufficient_history`, tier=`normal`."
+        ),
+        payload={
+            "series": series,
+            "higher_is_worse": higher_is_worse,
+            "min_floor_stddev": min_floor_stddev,
+        },
+        required_keys=("status", "tier", "rule"),
+    )
+    tier = str(verdict["tier"]).strip().lower()
+    if tier not in {"normal", "1sigma", "2sigma", "3sigma"}:
+        raise ValueError(f"Invalid AI control-band tier: {tier!r}")
+    latest = series[-1] if series else 0.0
     return {
-        "status": "breach" if tier != "normal" else "healthy",
+        "status": str(verdict["status"]).strip(),
         "tier": tier,
         "latest": round(latest, 4),
-        "mean": round(mean, 4),
-        "stddev": round(stddev, 4),
-        "z_score": round(z, 3),
-        "rule": rule,
+        "rule": str(verdict["rule"]).strip(),
+        "summary": str(verdict.get("summary", "")).strip(),
     }
 
 
 def fetch_github_ci_failure_series(repo: str, token: str, buckets: int = 10) -> list[float]:
-    """Build deterministic CI failure-rate buckets from recent GitHub Actions runs."""
+    """Fetch recent GitHub Actions failure-rate buckets."""
     if not repo or not token:
         return []
     api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
@@ -118,7 +93,7 @@ def fetch_github_ci_failure_series(repo: str, token: str, buckets: int = 10) -> 
 
 
 def fetch_github_pr_cycle_series(repo: str, token: str, buckets: int = 8) -> list[float]:
-    """Build deterministic PR cycle-time (hours) buckets from recently merged GitHub PRs."""
+    """Fetch PR cycle-time (hours) buckets from recently merged GitHub PRs."""
     if not repo or not token:
         return []
     api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
@@ -190,7 +165,7 @@ def evaluate_bands_config(
     bands_cfg: dict[str, Any],
     observed_series: dict[str, list[float]],
 ) -> dict[str, Any]:
-    """Evaluate all configured metrics against bands.yaml tier definitions."""
+    """Evaluate all configured metrics against bands.yaml tier definitions using Copilot AI."""
     metrics_cfg = bands_cfg.get("metrics", {})
     results: dict[str, Any] = {}
     highest_tier = "normal"
@@ -219,7 +194,7 @@ def evaluate_bands_config(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run deterministic Stage 6 control-band check.")
+    parser = argparse.ArgumentParser(description="Run Copilot AI Stage 6 control-band check.")
     parser.add_argument("--bands-config", type=Path, required=True)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--metrics-json", type=Path, default=None)

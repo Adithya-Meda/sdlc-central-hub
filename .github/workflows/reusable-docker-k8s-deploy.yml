@@ -23,6 +23,10 @@ on:
         type: boolean
         default: false
     secrets:
+      COPILOT_GITHUB_TOKEN:
+        required: false
+      GH_MODELS_TOKEN:
+        required: false
       AWS_ROLE_ARN:
         required: false
       KUBECONFIG_B64:
@@ -38,6 +42,7 @@ permissions:
   contents: read
   id-token: write
   packages: write
+  models: read
 
 jobs:
   package-and-validate:
@@ -264,8 +269,11 @@ jobs:
           ref: ${{ inputs.platform_ref }}
           token: ${{ secrets.PLATFORM_TOKEN || github.token }}
           path: platform
-      - name: Enforce Dual-Mode Production Approval Gate
+      - name: Enforce Dual-Mode Production Approval Gate (Copilot AI)
         env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
           APPROVE_PROD: ${{ inputs.approve_production }}
           IS_PRIVATE: ${{ github.event.repository.private }}
           GATE_ACTOR: ${{ github.actor }}
@@ -275,7 +283,7 @@ jobs:
             exit 1
           fi
           if [ "$APPROVE_PROD" = "true" ]; then
-            python3 platform/scripts/gate_enforcer.py --actor "$GATE_ACTOR" --association OWNER --strict-codeowners
+            PYTHONPATH="platform/scripts" python3 platform/scripts/gate_enforcer.py --actor "$GATE_ACTOR" --association OWNER --strict-codeowners
           else
             echo "Public repo: delegating manual production approval to GitHub Environment Required Reviewers."
           fi

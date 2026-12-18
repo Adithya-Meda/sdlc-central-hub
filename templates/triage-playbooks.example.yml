@@ -1,0 +1,17 @@
+version: 1
+
+# Optional downstream scenario overrides/additions. Copy to `.github/triage-playbooks.yml`.
+routing_targets:
+  infra-team:
+    github_mentions: ["@platform-infra"]
+    slack_channel_env: "SLACK_CHANNEL_INFRA"
+
+scenarios:
+  - id: custom_service_quota_breach
+    description: "Upstream API or cloud quota exhausted (429 / LimitExceededException) during integration tests or deployment."
+    action: escalate_only
+    max_attempts: 0
+    apply_labels: ["infra-escalation", "ai-paused"]
+    notify_target: infra-team
+    runbook_hints:
+      - "Check cloud service quotas and API rate-limit tiers with the Infra team."

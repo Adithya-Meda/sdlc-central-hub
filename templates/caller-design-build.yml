@@ -1,0 +1,21 @@
+# Thin downstream caller for Stage 2 -> Stage 3 Design-to-Build automation.
+# Copy to `.github/workflows/sdlc-design-build.yml`.
+name: SDLC Design-to-Build
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "documentation/features/*-spec.md"
+      - "documentation/features/*-plan.md"
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  models: read
+
+jobs:
+  design-to-build:
+    uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-design-build.yml@main
+    secrets: inherit

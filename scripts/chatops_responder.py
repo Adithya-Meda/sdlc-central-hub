@@ -1,21 +1,19 @@
-"""Stage 6 ChatOps first-responder handler for Slack/Teams/GitHub incident dispatches."""
+"""Stage 6 Copilot AI ChatOps first-responder handler for Slack/Teams/GitHub incident dispatches."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import re
 import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ai_check_runner import run_copilot_json_check
 from gate_enforcer import is_authorized_approver
 from postmortem_loop import generate_postmortem_artifacts
-
-APPROVE_ROLLBACK_RE = re.compile(r"^\s*(?:go\.?|approve(?:\s+rollback)?|confirm)\s*$", re.IGNORECASE)
 
 
 def evaluate_chatops_request(
@@ -27,39 +25,37 @@ def evaluate_chatops_request(
     recent_commits: list[str] | None = None,
     staging_rollback_verified: bool = True,
 ) -> dict[str, Any]:
-    """Process an incident channel message with human confirmation before rollback."""
+    """Use Copilot AI + authorization check to process an incident channel message."""
     authorized, auth_reason = is_authorized_approver(
         requester, association, codeowners_path
     )
-    clean_msg = (message or "").strip()
-    is_rollback_confirm = bool(APPROVE_ROLLBACK_RE.match(clean_msg))
-
-    if is_rollback_confirm:
-        if not authorized:
-            return {
-                "action": "deny_rollback",
-                "authorized": False,
-                "reply": f"Rollback denied: {auth_reason}",
-            }
-        return {
-            "action": "execute_rollback",
-            "authorized": True,
-            "reply": (
-                f"Rollback authorized by `@{requester}`. Rehearsed staging rollback verified={staging_rollback_verified}. "
-                "Executing rollback workflow and writing lessons/*.md post-mortem."
-            ),
-        }
-
-    commits_preview = ", ".join((recent_commits or [])[:3]) or "none observed"
-    return {
-        "action": "diagnose",
-        "authorized": authorized,
-        "reply": (
-            f"Investigating report from `{requester}` (`{clean_msg[:180]}`). "
-            f"Recent deploy commits: {commits_preview}. "
-            f"Rehearsed staging rollback available: {staging_rollback_verified}. "
-            "Reply `Go.` from an authorized CODEOWNER to trigger rollback, or `/research` on the generated intent issue for a full fix."
+    verdict = run_copilot_json_check(
+        check_name="chatops-incident-triage",
+        instructions=(
+            "Return JSON: {\"action\": \"execute_rollback\"|\"deny_rollback\"|\"diagnose\", \"reply\": \"<concise Slack/Markdown message>\"}.\n"
+            "Rules:\n"
+            "1. If the message confirms/approves running a rollback (e.g. 'Go.', 'approve rollback', 'confirm') AND `authorized` is false, return action=`deny_rollback` explaining `auth_reason`.\n"
+            "2. If the message confirms/approves running a rollback AND `authorized` is true, return action=`execute_rollback` acknowledging `requester` and noting rollback + post-mortem.\n"
+            "3. Otherwise return action=`diagnose` summarizing the report, recent commits, and prompting an authorized CODEOWNER to reply `Go.` to roll back."
         ),
+        payload={
+            "requester": requester,
+            "authorized": authorized,
+            "auth_reason": auth_reason,
+            "message": message,
+            "recent_commits": (recent_commits or [])[:5],
+            "staging_rollback_verified": staging_rollback_verified,
+        },
+        required_keys=("action", "reply"),
+        repo_root=codeowners_path.parent if codeowners_path.parent.exists() else None,
+    )
+    action = str(verdict["action"]).strip()
+    if action not in {"execute_rollback", "deny_rollback", "diagnose"}:
+        raise ValueError(f"Invalid AI ChatOps action: {action!r}")
+    return {
+        "action": action,
+        "authorized": authorized,
+        "reply": str(verdict["reply"]).strip(),
     }
 
 
@@ -121,7 +117,7 @@ def trigger_rollback_workflow(repo: str, workflow_file: str = "sdlc-ci-cd.yml") 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Handle Stage 6 ChatOps incident command.")
+    parser = argparse.ArgumentParser(description="Handle Stage 6 ChatOps incident command via Copilot AI.")
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--requester", required=True)
     parser.add_argument("--association", default="MEMBER")

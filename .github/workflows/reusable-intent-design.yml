@@ -83,7 +83,7 @@ jobs:
 
             ISSUE_TITLE="Design from ${INTENT_PATH}" \
             ISSUE_BODY="$INTENT_BODY" \
-            python platform/scripts/agent_slash_runner.py \
+            PYTHONPATH="platform/scripts" python platform/scripts/agent_slash_runner.py \
               --repo-root app \
               --platform-root platform \
               --command "/design" \

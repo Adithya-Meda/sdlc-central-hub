@@ -16,6 +16,10 @@ on:
         type: boolean
         default: false
     secrets:
+      COPILOT_GITHUB_TOKEN:
+        required: false
+      GH_MODELS_TOKEN:
+        required: false
       SONAR_TOKEN:
         required: false
       SNYK_TOKEN:
@@ -37,6 +41,7 @@ permissions:
   security-events: write
   id-token: write
   packages: write
+  models: read
 
 jobs:
   ci:
@@ -45,6 +50,8 @@ jobs:
       platform_repo: ${{ inputs.platform_repo }}
       platform_ref: ${{ inputs.platform_ref }}
     secrets:
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+      GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
       PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
 
   security:
@@ -55,6 +62,8 @@ jobs:
       platform_repo: ${{ inputs.platform_repo }}
       platform_ref: ${{ inputs.platform_ref }}
     secrets:
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+      GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
       PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
@@ -71,6 +80,8 @@ jobs:
       approve_production: ${{ inputs.approve_production }}
       rehearse_staging_rollback: ${{ inputs.rehearse_staging_rollback }}
     secrets:
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+      GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
       AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
       KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
       REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}

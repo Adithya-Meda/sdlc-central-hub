@@ -14,16 +14,18 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ai_check_runner import (
+    call_copilot_cli,
+    call_copilot_models,
+    get_copilot_token_candidates,
+    invoke_copilot,
+)
 from build_hooks import (
     evaluate_write_hook,
-    has_blocked_dockerfile_pattern,
-    has_destructive_pattern,
-    is_path_protected,
     record_hook_events,
     run_post_write_syntax_hook,
 )
 from load_config import load_and_clamp_config, resolve_branch_spec
-from verify_plan_sync import check_plan_drift
 
 COMMAND_TO_ROLE = {
     "/intent": "intent-intake",
@@ -559,148 +561,6 @@ def safe_write_blocks(
     return written, blocked
 
 
-def call_copilot_cli(
-    system_prompt: str,
-    user_prompt: str,
-    token: str,
-    model: str = "",
-    repo_root: Path | None = None,
-) -> str:
-    """Invoke official GitHub Copilot CLI (@github/copilot) in read-only prompt mode."""
-    copilot_bin = os.environ.get("COPILOT_CLI_BIN") or shutil.which("copilot")
-    if not copilot_bin:
-        raise FileNotFoundError("copilot CLI not found in PATH")
-
-    cli_model = model.split("/", 1)[1] if "/" in model else model
-    combined_prompt = (
-        f"System Instructions:\n{system_prompt}\n\n---\n\nUser Task:\n{user_prompt}"
-    )
-    cmd = [
-        copilot_bin,
-        "-p",
-        combined_prompt,
-        "-s",
-        "--no-ask-user",
-        "--disable-builtin-mcps",
-        "--allow-all-tools",
-        "--deny-tool",
-        "write",
-        "--deny-tool",
-        "shell",
-    ]
-    if cli_model and cli_model != "auto":
-        cmd.extend(["--model", cli_model])
-    if repo_root is not None:
-        cmd.extend(["--add-dir", str(repo_root.resolve())])
-
-    env = os.environ.copy()
-    env["COPILOT_GITHUB_TOKEN"] = token
-    proc = subprocess.run(
-        cmd,
-        cwd=str(repo_root.resolve()) if repo_root is not None else None,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=240,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()[:500]
-        raise RuntimeError(f"copilot CLI exited {proc.returncode}: {detail}")
-    return proc.stdout.strip()
-
-
-def invoke_copilot(
-    system_prompt: str,
-    user_prompt: str,
-    token_candidates: list[tuple[str, str]],
-    model: str,
-    use_custom_models_url: bool,
-    has_cli: bool,
-    repo_root: Path,
-) -> tuple[str | None, list[str]]:
-    """Run Copilot CLI or custom Models endpoint across ordered token candidates."""
-    errors: list[str] = []
-    for env_name, tok in token_candidates:
-        try:
-            if has_cli and not use_custom_models_url:
-                reply = call_copilot_cli(
-                    system_prompt,
-                    user_prompt,
-                    tok,
-                    model=model,
-                    repo_root=repo_root,
-                )
-            else:
-                reply = call_copilot_models(
-                    system_prompt,
-                    user_prompt,
-                    tok,
-                    model=model or "openai/gpt-4.1",
-                )
-            if reply and reply.strip():
-                return reply, errors
-            errors.append(f"{env_name}: empty output")
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
-            errors.append(f"{env_name}: HTTP {exc.code} {err_body}")
-        except (
-            FileNotFoundError,
-            subprocess.SubprocessError,
-            urllib.error.URLError,
-            RuntimeError,
-            KeyError,
-            IndexError,
-            json.JSONDecodeError,
-        ) as exc:
-            errors.append(f"{env_name}: {exc}")
-    return None, errors
-
-
-def call_copilot_models(
-    system_prompt: str,
-    user_prompt: str,
-    token: str,
-    model: str = "openai/gpt-4.1",
-) -> str:
-    """Invoke GitHub Models inference endpoint using repository/workflow token."""
-    endpoint = os.environ.get(
-        "GITHUB_MODELS_URL",
-        "https://models.github.ai/inference/chat/completions",
-    )
-    payload = json.dumps(
-        {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.2,
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        endpoint,
-        data=payload,
-        method="POST",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "User-Agent": "sdlc-agentic-platform",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        try:
-            body = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"Invalid JSON from {endpoint} (HTTP {resp.status}): {raw[:300]!r}"
-            ) from exc
-    return body["choices"][0]["message"]["content"]
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run slash-command SDLC agent.")
     parser.add_argument("--repo-root", type=Path, default=Path("."))
@@ -837,15 +697,9 @@ def main() -> int:
         )
         return 0
 
-    token_candidates: list[tuple[str, str]] = []
-    seen_tokens: set[str] = set()
-    for env_name in ("COPILOT_GITHUB_TOKEN", "GH_MODELS_TOKEN", "GITHUB_TOKEN"):
-        val = os.environ.get(env_name, "").strip()
-        if val and val not in seen_tokens:
-            seen_tokens.add(val)
-            token_candidates.append((env_name, val))
+    token_candidates = get_copilot_token_candidates()
     if not token_candidates:
-        print("COPILOT_GITHUB_TOKEN, GH_MODELS_TOKEN, or GITHUB_TOKEN is required.", file=sys.stderr)
+        print("COPILOT_GITHUB_TOKEN or GH_MODELS_TOKEN is required.", file=sys.stderr)
         return 1
 
     model = os.environ.get("COPILOT_MODEL", "").strip()

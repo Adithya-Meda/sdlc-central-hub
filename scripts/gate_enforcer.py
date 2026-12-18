@@ -1,29 +1,12 @@
-"""Dual-Mode Manual Approval Gate verification backed by CODEOWNERS and actor permissions."""
+"""Copilot AI-powered Manual Approval Gate verification backed by CODEOWNERS and actor context."""
 
 from __future__ import annotations
 
 import argparse
 import os
-import sys
 from pathlib import Path
 
-ALLOWED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
-
-
-def parse_codeowners(codeowners_path: Path) -> set[str]:
-    """Extract @user handles from .github/CODEOWNERS (teams checked via association)."""
-    handles: set[str] = set()
-    if not codeowners_path.is_file():
-        return handles
-    for raw_line in codeowners_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        for token in parts[1:]:
-            if token.startswith("@") and "/" not in token:
-                handles.add(token.lstrip("@").lower())
-    return handles
+from ai_check_runner import run_copilot_json_check
 
 
 def is_authorized_approver(
@@ -32,23 +15,34 @@ def is_authorized_approver(
     codeowners_path: Path,
     require_explicit_codeowner: bool = False,
 ) -> tuple[bool, str]:
-    """Validate that an approver is a non-bot collaborator/codeowner."""
-    clean_actor = actor.strip().lower()
-    if not clean_actor or clean_actor.endswith("[bot]") or clean_actor == "github-actions":
-        return False, f"Bot or empty actor {actor!r} cannot approve gated actions."
-
-    if author_association not in ALLOWED_ASSOCIATIONS:
-        return False, f"Actor {actor!r} association {author_association!r} is not authorized."
-
-    explicit_owners = parse_codeowners(codeowners_path)
-    if require_explicit_codeowner and explicit_owners and clean_actor not in explicit_owners:
-        return False, f"Actor {actor!r} is not listed as an individual owner in CODEOWNERS."
-
-    return True, f"Approved by authorized maintainer {actor!r} ({author_association})."
+    """Use GitHub Copilot AI to verify whether an approver is an authorized human maintainer."""
+    codeowners_text = (
+        codeowners_path.read_text(encoding="utf-8") if codeowners_path.is_file() else ""
+    )
+    verdict = run_copilot_json_check(
+        check_name="gate-enforcer-audit",
+        instructions=(
+            "Return JSON: {\"authorized\": true | false, \"reason\": \"<short reason>\"}.\n"
+            "Rules:\n"
+            "1. Reject (`authorized: false`) empty actors, `[bot]` accounts, or `github-actions`.\n"
+            "2. Reject unless `author_association` is OWNER, MEMBER, or COLLABORATOR.\n"
+            "3. If `require_explicit_codeowner` is true and `codeowners` lists individual `@user` handles, reject if `actor` is not one of those handles.\n"
+            "4. Otherwise authorize (`authorized: true`)."
+        ),
+        payload={
+            "actor": actor,
+            "author_association": author_association,
+            "require_explicit_codeowner": require_explicit_codeowner,
+            "codeowners": codeowners_text[:4000],
+        },
+        required_keys=("authorized", "reason"),
+        repo_root=codeowners_path.parent if codeowners_path.parent.exists() else None,
+    )
+    return bool(verdict["authorized"]), str(verdict["reason"]).strip()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify manual approval gate authorization.")
+    parser = argparse.ArgumentParser(description="Verify manual approval gate authorization via Copilot AI.")
     parser.add_argument("--actor", default=os.environ.get("GATE_ACTOR", ""))
     parser.add_argument(
         "--association",

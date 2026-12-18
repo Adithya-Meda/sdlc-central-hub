@@ -1,0 +1,36 @@
+# Thin downstream caller for 24/7 extensible autonomous triage & CVE/CI heal loop.
+# Copy to `.github/workflows/sdlc-autonomous-triage.yml`.
+name: SDLC Autonomous Triage
+
+on:
+  workflow_run:
+    workflows: ["SDLC CI/CD", "SDLC Continuous Agent Evals"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      failed_run_id:
+        description: "Optional failed workflow run ID to triage"
+        required: false
+        default: ""
+        type: string
+      head_branch:
+        description: "Optional branch name"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+  models: read
+
+jobs:
+  triage:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    uses: Adithya-Meda/sdlc-central-hub/.github/workflows/reusable-autonomous-triage.yml@main
+    with:
+      failed_run_id: ${{ inputs.failed_run_id || github.event.workflow_run.id || '' }}
+      head_branch: ${{ inputs.head_branch || github.event.workflow_run.head_branch || github.ref_name }}
+    secrets: inherit

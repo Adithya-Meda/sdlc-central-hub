@@ -1,77 +1,49 @@
-"""Stage 4 visual UI & DOM asset-wiring verification (with optional Playwright screenshot)."""
+"""Stage 4 Copilot AI UI, CSP, and asset-wiring verification (with optional Playwright screenshot)."""
 
 from __future__ import annotations
 
 import argparse
-import html.parser
 import json
-import os
-import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-
-class _AssetParser(html.parser.HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.scripts: list[str] = []
-        self.stylesheets: list[str] = []
-        self.inline_event_handlers: list[str] = []
-        self.has_csp = False
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = dict(attrs)
-        for k in attr_map:
-            if k.lower().startswith("on"):
-                self.inline_event_handlers.append(f"<{tag} {k}=...>")
-        if tag == "script" and attr_map.get("src"):
-            self.scripts.append(attr_map["src"] or "")
-        elif tag == "link" and (attr_map.get("rel") or "").lower() == "stylesheet" and attr_map.get("href"):
-            self.stylesheets.append(attr_map["href"] or "")
-        elif tag == "meta" and (attr_map.get("http-equiv") or "").lower() == "content-security-policy":
-            self.has_csp = bool(attr_map.get("content"))
+from ai_check_runner import run_copilot_json_check
 
 
 def verify_ui_directory(ui_src_dir: Path) -> dict[str, Any]:
-    """Verify HTML CSP, script/stylesheet wiring, and absence of unsafe DOM sinks."""
+    """Use Copilot AI to audit index.html, JS, and CSS for CSP, wiring, and XSS sinks."""
     index_path = ui_src_dir / "index.html"
     if not index_path.is_file():
         return {"ok": True, "skipped": True, "reason": "no index.html found"}
 
-    html_text = index_path.read_text(encoding="utf-8")
-    parser = _AssetParser()
-    parser.feed(html_text)
+    assets: dict[str, str] = {}
+    for file_path in sorted(ui_src_dir.iterdir()):
+        if file_path.is_file() and file_path.suffix in {".html", ".js", ".css"}:
+            if file_path.name.endswith(".example.js"):
+                continue
+            assets[file_path.name] = file_path.read_text(encoding="utf-8", errors="replace")[:12000]
 
-    errors: list[str] = []
-    if not parser.has_csp:
-        errors.append("index.html is missing a Content-Security-Policy meta tag")
-    if parser.inline_event_handlers:
-        errors.append(f"inline DOM event handlers violate CSP: {parser.inline_event_handlers[:3]}")
-
-    referenced = {
-        Path(src.split("?")[0]).name
-        for src in (parser.scripts + parser.stylesheets)
-        if not src.startswith(("http://", "https://", "//"))
-    }
-
-    for asset in sorted(list(ui_src_dir.glob("*.js")) + list(ui_src_dir.glob("*.css"))):
-        if asset.name.endswith(".example.js"):
-            continue
-        if asset.name not in referenced:
-            errors.append(f"unwired frontend asset `{asset.name}` is not referenced in index.html")
-        if asset.suffix == ".js":
-            js_text = asset.read_text(encoding="utf-8")
-            if re.search(r"\.innerHTML\s*=|\bdocument\.write\s*\(", js_text):
-                errors.append(f"unsafe DOM sink (`innerHTML`/`document.write`) found in `{asset.name}`")
-
+    verdict = run_copilot_json_check(
+        check_name="ui-csp-and-wiring-audit",
+        instructions=(
+            "Return JSON: {\"ok\": true | false, \"referenced_assets\": [\"...\"], \"errors\": [\"...\"]}.\n"
+            "Inspect the frontend UI files and fail (`ok: false`) if:\n"
+            "1. `index.html` lacks a Content-Security-Policy meta tag or uses inline DOM event handlers (`onclick=`, etc.).\n"
+            "2. Any `.js` or `.css` asset in the directory is not referenced via `<script src=...>` or `<link rel=\"stylesheet\" href=...>` in `index.html`.\n"
+            "3. Any JS file uses unsafe DOM sinks (`innerHTML` assignment or `document.write()`)."
+        ),
+        payload={"ui_dir": str(ui_src_dir), "files": assets},
+        required_keys=("ok", "referenced_assets", "errors"),
+        repo_root=ui_src_dir,
+    )
     return {
-        "ok": len(errors) == 0,
+        "ok": bool(verdict["ok"]),
         "skipped": False,
         "checked_dir": str(ui_src_dir),
-        "referenced_assets": sorted(referenced),
-        "errors": errors,
+        "referenced_assets": list(verdict.get("referenced_assets") or []),
+        "errors": [str(e) for e in (verdict.get("errors") or [])],
     }
 
 
@@ -128,7 +100,7 @@ print("SCREENSHOT_OK:" + {str(screenshot_out.resolve())!r})
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify UI CSP, asset wiring, and optional visual screenshot.")
+    parser = argparse.ArgumentParser(description="Verify UI CSP, asset wiring, and visual check via Copilot AI.")
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--ui-dir", type=Path, default=None)
     parser.add_argument("--screenshot-out", type=Path, default=None)

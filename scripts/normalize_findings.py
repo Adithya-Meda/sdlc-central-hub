@@ -1,110 +1,81 @@
-"""Normalize SARIF and scanner JSON reports into findings-summary.json."""
+"""Copilot AI-powered normalization and risk classification for SARIF and SonarQube findings."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
-SEVERITY_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
-
-SARIF_LEVEL_TO_SEVERITY = {
-    "note": "LOW",
-    "warning": "MEDIUM",
-    "error": "HIGH",
-}
+from ai_check_runner import run_copilot_json_check
 
 
-def _map_sarif_severity(result: dict[str, Any], rule_meta: dict[str, Any]) -> str:
-    props = result.get("properties") or {}
-    rule_props = rule_meta.get("properties") or {}
-    raw_sev = (
-        props.get("security-severity")
-        or rule_props.get("security-severity")
-        or props.get("severity")
-        or result.get("level", "warning")
+def _classify_findings_with_ai(
+    raw_items: list[dict[str, Any]],
+    threshold: str,
+) -> list[dict[str, Any]]:
+    """Use GitHub Copilot AI to classify normalized security/quality findings and blocking status."""
+    if not raw_items:
+        return []
+    verdict = run_copilot_json_check(
+        check_name="findings-triage",
+        instructions=(
+            "Return JSON: {\"findings\": [{\"tool\": \"...\", \"rule_id\": \"...\", \"severity\": \"LOW\"|\"MEDIUM\"|\"HIGH\"|\"CRITICAL\", "
+            "\"blocking\": true|false, \"file\": \"...\", \"line\": 0, \"message\": \"...\"}]}.\n"
+            f"Normalize every item in `raw_items`. Mark `blocking: true` when severity meets or exceeds `threshold` ({threshold.upper()}) "
+            "or poses an exploitable security/secret leak risk."
+        ),
+        payload={"threshold": threshold.upper(), "raw_items": raw_items[:100]},
+        required_keys=("findings",),
     )
-    if isinstance(raw_sev, (int, float)) or (
-        isinstance(raw_sev, str) and raw_sev.replace(".", "", 1).isdigit()
-    ):
-        score = float(raw_sev)
-        if score >= 9.0:
-            return "CRITICAL"
-        if score >= 7.0:
-            return "HIGH"
-        if score >= 4.0:
-            return "MEDIUM"
-        return "LOW"
-    text = str(raw_sev).strip().upper()
-    if text in SEVERITY_ORDER:
-        return text
-    return SARIF_LEVEL_TO_SEVERITY.get(str(raw_sev).lower(), "MEDIUM")
+    return list(verdict["findings"])
 
 
-def parse_sarif_file(path: Path, threshold: str) -> list[dict[str, Any]]:
-    """Extract normalized findings from a SARIF 2.1.0 report."""
+def parse_sarif_file(path: Path, threshold: str = "HIGH", *, tool_name: str = "") -> list[dict[str, Any]]:
+    """Extract SARIF 2.1.0 entries and classify severity/blocking via Copilot AI."""
     payload = json.loads(path.read_text(encoding="utf-8"))
-    findings: list[dict[str, Any]] = []
-    min_rank = SEVERITY_ORDER.get(threshold.upper(), 3)
-
+    raw_items: list[dict[str, Any]] = []
     for run in payload.get("runs", []):
         driver = run.get("tool", {}).get("driver", {})
-        tool_name = driver.get("name", path.stem)
+        detected_tool = tool_name or driver.get("name", path.stem)
         rules = {r.get("id"): r for r in driver.get("rules", []) if r.get("id")}
-
         for result in run.get("results", []):
             rule_id = result.get("ruleId", "unknown")
             rule_meta = rules.get(rule_id, {})
-            severity = _map_sarif_severity(result, rule_meta)
             loc = (result.get("locations") or [{}])[0].get("physicalLocation", {})
-            artifact = loc.get("artifactLocation", {}).get("uri", "")
-            line = loc.get("region", {}).get("startLine", 0)
-            findings.append(
+            raw_items.append(
                 {
-                    "tool": tool_name,
+                    "tool": detected_tool,
                     "rule_id": rule_id,
-                    "severity": severity,
-                    "blocking": SEVERITY_ORDER[severity] >= min_rank,
-                    "file": artifact,
-                    "line": line,
+                    "level": result.get("level", "warning"),
+                    "properties": result.get("properties") or rule_meta.get("properties") or {},
+                    "file": loc.get("artifactLocation", {}).get("uri", ""),
+                    "line": loc.get("region", {}).get("startLine", 0),
                     "message": result.get("message", {}).get("text", "")[:400],
                 }
             )
-    return findings
+    return _classify_findings_with_ai(raw_items, threshold)
 
 
-def parse_sonar_file(path: Path, threshold: str) -> list[dict[str, Any]]:
-    """Extract normalized findings from a SonarQube issues JSON export."""
+def parse_sonar_file(path: Path, threshold: str = "HIGH") -> list[dict[str, Any]]:
+    """Extract SonarQube JSON issues and classify severity/blocking via Copilot AI."""
     payload = json.loads(path.read_text(encoding="utf-8"))
-    sonar_map = {
-        "INFO": "LOW",
-        "MINOR": "LOW",
-        "MAJOR": "MEDIUM",
-        "CRITICAL": "HIGH",
-        "BLOCKER": "CRITICAL",
-    }
-    min_rank = SEVERITY_ORDER.get(threshold.upper(), 3)
-    findings: list[dict[str, Any]] = []
-    for issue in payload.get("issues", []):
-        sev = sonar_map.get(str(issue.get("severity", "MAJOR")).upper(), "MEDIUM")
-        findings.append(
-            {
-                "tool": "SonarQube",
-                "rule_id": issue.get("rule", "unknown"),
-                "severity": sev,
-                "blocking": SEVERITY_ORDER[sev] >= min_rank,
-                "file": issue.get("component", ""),
-                "line": issue.get("line", 0),
-                "message": str(issue.get("message", ""))[:400],
-            }
-        )
-    return findings
+    raw_items = [
+        {
+            "tool": "SonarQube",
+            "rule_id": issue.get("rule", "unknown"),
+            "sonar_severity": str(issue.get("severity", "MAJOR")),
+            "file": issue.get("component", ""),
+            "line": issue.get("line", 0),
+            "message": str(issue.get("message", ""))[:400],
+        }
+        for issue in payload.get("issues", [])
+    ]
+    return _classify_findings_with_ai(raw_items, threshold)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Normalize SARIF/Sonar findings.")
+    parser = argparse.ArgumentParser(description="Normalize SARIF/Sonar findings via Copilot AI.")
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fail-on-severity", default="HIGH")
@@ -117,7 +88,7 @@ def main() -> int:
         for sonar_file in sorted(args.input_dir.rglob("*sonar*.json")):
             all_findings.extend(parse_sonar_file(sonar_file, args.fail_on_severity))
 
-    blocking_count = sum(1 for item in all_findings if item["blocking"])
+    blocking_count = sum(1 for item in all_findings if item.get("blocking"))
     summary = {
         "total": len(all_findings),
         "blocking": blocking_count,

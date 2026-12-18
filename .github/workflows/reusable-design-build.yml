@@ -1,0 +1,138 @@
+name: Reusable Stage 2-to-3 Design-to-Build Automation
+
+on:
+  workflow_call:
+    inputs:
+      platform_repo:
+        type: string
+        default: Adithya-Meda/sdlc-central-hub
+      platform_ref:
+        type: string
+        default: main
+    secrets:
+      COPILOT_GITHUB_TOKEN:
+        required: false
+      GH_MODELS_TOKEN:
+        required: false
+      PLATFORM_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  models: read
+
+jobs:
+  design-to-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: 2
+
+      - name: Checkout central platform repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform_repo }}
+          ref: ${{ inputs.platform_ref }}
+          token: ${{ secrets.PLATFORM_TOKEN || github.token }}
+          path: platform
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --quiet pyyaml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: npm install -g @github/copilot
+
+      - name: Trigger Stage 3 /implement from merged spec.md / plan.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
+          BASE_BRANCH: ${{ github.ref_name }}
+          SDLC_HOOK_LOG: sdlc-hooks.jsonl
+        run: |
+          CHANGED_DOCS=$(git -C app diff --name-only HEAD~1..HEAD -- 'documentation/features/*-spec.md' 'documentation/features/*-plan.md' | grep -v '/0001-' || true)
+          if [ -z "$CHANGED_DOCS" ]; then
+            echo "No approved design spec/plan updates detected."
+            exit 0
+          fi
+
+          # Deduplicate by feature slug (e.g., issue-7 or breach-20261218)
+          SLUGS=$(for f in $CHANGED_DOCS; do
+            b=$(basename "$f" .md)
+            b=${b%-spec}
+            b=${b%-plan}
+            echo "$b"
+          done | sort -u)
+
+          for SLUG in $SLUGS; do
+            SPEC_FILE="app/documentation/features/${SLUG}-spec.md"
+            PLAN_FILE="app/documentation/features/${SLUG}-plan.md"
+            INTENT_FILE="app/intent/${SLUG}-intent.md"
+            if [ ! -f "$INTENT_FILE" ]; then
+              INTENT_FILE="app/intent/${SLUG}.md"
+            fi
+
+            ISSUE_NUM="0"
+            if echo "$SLUG" | grep -qE '^issue-[0-9]+$'; then
+              ISSUE_NUM="${SLUG#issue-}"
+            fi
+
+            IMPL_BRANCH="build/${SLUG}"
+            git -C app checkout -B "$IMPL_BRANCH" "origin/${BASE_BRANCH}"
+
+            CONTEXT=""
+            if [ -f "$INTENT_FILE" ]; then
+              CONTEXT="${CONTEXT}\n\n## Intent Artifact\n$(cat "$INTENT_FILE")"
+            fi
+            if [ -f "$SPEC_FILE" ]; then
+              CONTEXT="${CONTEXT}\n\n## Approved Technical Spec\n$(cat "$SPEC_FILE")"
+            fi
+            if [ -f "$PLAN_FILE" ]; then
+              CONTEXT="${CONTEXT}\n\n## Approved Implementation Plan\n$(cat "$PLAN_FILE")"
+            fi
+
+            ISSUE_TITLE="Build from approved design: ${SLUG}" \
+            ISSUE_BODY="$CONTEXT" \
+            PYTHONPATH="platform/scripts" python platform/scripts/agent_slash_runner.py \
+              --repo-root app \
+              --platform-root platform \
+              --command "/implement" \
+              --issue-number "$ISSUE_NUM"
+
+            cd app
+            if [ -f .sdlc-agent-output.md ]; then
+              mv -f .sdlc-agent-output.md ../sdlc-agent-output.md
+            fi
+            if [ -n "$(git status --porcelain)" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add -A
+              if ! git diff --cached --quiet; then
+                git commit -m "feat(sdlc): implement approved design ${SLUG}"
+                git push -u origin "$IMPL_BRANCH" --force
+                PR_BODY="Automated Stage 3 implementation from merged \`${SLUG}\` spec/plan (with AI hooks, code-simplifier, unit tests, and verifier). Requires human CODEOWNERS approval."
+                if [ -f ../sdlc-agent-output.md ]; then
+                  PR_BODY=$(cat ../sdlc-agent-output.md)
+                fi
+                if [ -z "$(gh pr list --repo "${{ github.repository }}" --head "$IMPL_BRANCH" --state open --json number --jq '.[0].number')" ]; then
+                  gh pr create --repo "${{ github.repository }}" --head "$IMPL_BRANCH" --base "$BASE_BRANCH" \
+                    --title "feat(sdlc): implement ${SLUG}" \
+                    --body "$PR_BODY"
+                fi
+              fi
+            fi
+            cd ..
+          done

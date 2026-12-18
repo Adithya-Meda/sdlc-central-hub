@@ -1,59 +1,50 @@
-"""Verify that changed files in a PR remain synchronized with documentation/features/*-plan.md."""
+"""Use GitHub Copilot AI to verify PR diffs remain synchronized with documentation/features/*-plan.md."""
 
 from __future__ import annotations
 
 import argparse
-import re
 import subprocess
 import sys
 from pathlib import Path
 
-PLAN_PATH_RE = re.compile(r"`([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]+)`")
-IGNORED_PREFIXES = ("documentation/", "intent/", "lessons/", "evals/", "metrics/")
-
-
-def extract_planned_files(plan_markdown: str) -> set[str]:
-    """Parse backticked file paths listed under the plan document."""
-    found: set[str] = set()
-    for match in PLAN_PATH_RE.finditer(plan_markdown or ""):
-        candidate = match.group(1).strip().lstrip("./")
-        if "/" in candidate or candidate.endswith((".js", ".py", ".ts", ".json", ".yml", ".yaml", ".html", ".css")):
-            found.add(candidate)
-    return found
+from ai_check_runner import run_copilot_json_check
 
 
 def check_plan_drift(
     changed_files: list[str],
     plan_paths: list[Path],
 ) -> tuple[bool, list[str]]:
-    """Return (ok, unlisted_files). Always passes if plan itself was updated or no plan files exist."""
+    """Ask Copilot AI whether changed_files align with committed plan.md artifacts."""
     if not plan_paths:
         return True, []
 
     clean_changed = [f.replace("\\", "/").strip().lstrip("./") for f in changed_files if f.strip()]
-    plan_rel_set = {p.as_posix().lstrip("./") for p in plan_paths}
-
-    # If any plan.md was modified alongside the diff, treat plan synchronization as maintained.
-    for ch in clean_changed:
-        if ch.endswith("-plan.md") or ch in plan_rel_set:
-            return True, []
-
-    planned: set[str] = set()
-    for p in plan_paths:
-        if p.is_file():
-            planned |= extract_planned_files(p.read_text(encoding="utf-8"))
-
-    unlisted: list[str] = []
-    for ch in clean_changed:
-        if ch.startswith(IGNORED_PREFIXES) or ch.startswith(".sdlc-"):
-            continue
-        if ch not in planned:
-            unlisted.append(ch)
-    return len(unlisted) == 0, unlisted
+    plans_payload = {
+        p.as_posix(): p.read_text(encoding="utf-8")[:8000]
+        for p in plan_paths
+        if p.is_file()
+    }
+    verdict = run_copilot_json_check(
+        check_name="plan-sync-audit",
+        instructions=(
+            "Return JSON: {\"ok\": true | false, \"unlisted_files\": [\"...\"], \"reason\": \"<short reason>\"}.\n"
+            "Verify whether every code/config file in `changed_files` is accounted for in `plans`, OR whether a `*-plan.md` file itself was updated alongside the changes.\n"
+            "Files under `documentation/`, `intent/`, `lessons/`, `evals/`, `metrics/`, or `.sdlc-*` do not require listing in plan.md.\n"
+            "If unlisted code/config files exist and no plan.md was updated in `changed_files`, set ok=false and list them in `unlisted_files`."
+        ),
+        payload={
+            "changed_files": clean_changed,
+            "plans": plans_payload,
+        },
+        required_keys=("ok", "unlisted_files", "reason"),
+    )
+    ok = bool(verdict["ok"])
+    unlisted = [str(x) for x in (verdict.get("unlisted_files") or [])]
+    return ok, unlisted
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify PR diff matches committed plan.md.")
+    parser = argparse.ArgumentParser(description="Verify PR diff matches committed plan.md via Copilot AI.")
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument("--changed-files", nargs="*", default=None)
@@ -66,7 +57,7 @@ def main() -> int:
         if not p.name.startswith("0001-")
     )
     if not plan_paths:
-        print("No plan.md files found; skipping plan synchronization check.")
+        print("No active plan.md files found; skipping plan synchronization check.")
         return 0
 
     if args.changed_files is not None:
@@ -84,13 +75,13 @@ def main() -> int:
     ok, unlisted = check_plan_drift(changed, [root / rp for rp in rel_plans])
     if not ok:
         print(
-            "Plan drift detected: changed files are missing from plan.md (update plan.md in the same commit): "
+            "Copilot AI plan drift detected (update plan.md in the same commit): "
             + ", ".join(unlisted),
             file=sys.stderr,
         )
         return 1
 
-    print("Plan synchronization check passed.")
+    print("Copilot AI plan synchronization check passed.")
     return 0
 
 

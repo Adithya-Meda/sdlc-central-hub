@@ -40,6 +40,9 @@ jobs:
   dispatch-command:
     if: >
       github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'intent')) ||
+      (github.event_name == 'pull_request_review' && (github.event.review.state == 'changes_requested' || contains(github.event.review.body, '@copilot'))) ||
+      contains(github.event.comment.body, '@copilot') ||
       startsWith(github.event.comment.body, '/intent') ||
       startsWith(github.event.comment.body, '/research') ||
       startsWith(github.event.comment.body, '/design') ||
@@ -101,22 +104,77 @@ jobs:
       - name: Install PyYAML
         run: python -m pip install --quiet pyyaml
 
-      - name: Verify human authorization and Dual-Mode Gate
+      - name: Verify human authorization and Dual-Mode Gate (Copilot AI)
         env:
-          GATE_ACTOR: ${{ github.event.comment.user.login || github.actor }}
-          GATE_ASSOCIATION: ${{ github.event.comment.author_association || 'OWNER' }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
+          GATE_ACTOR: ${{ github.event.comment.user.login || github.event.review.user.login || github.event.issue.user.login || github.actor }}
+          GATE_ASSOCIATION: ${{ github.event.comment.author_association || github.event.review.author_association || github.event.issue.author_association || 'OWNER' }}
         run: |
-          python platform/scripts/gate_enforcer.py \
+          PYTHONPATH="platform/scripts" python platform/scripts/gate_enforcer.py \
             --actor "$GATE_ACTOR" \
             --association "$GATE_ASSOCIATION" \
             --codeowners app/.github/CODEOWNERS
+
+      - name: Resolve effective command and target issue/PR
+        id: cmd_ctx
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_BODY: ${{ github.event.comment.body || '' }}
+          REVIEW_BODY: ${{ github.event.review.body || '' }}
+          INPUT_CMD: ${{ inputs.command || '' }}
+          COMMENT_ISSUE_NUM: ${{ github.event.issue.number || '' }}
+          PR_NUM: ${{ github.event.pull_request.number || '' }}
+          INPUT_ISSUE_NUM: ${{ inputs.issue_number || '' }}
+          COMMENT_IS_PR: ${{ github.event.issue.pull_request != null }}
+          ISSUE_TITLE_RAW: ${{ github.event.issue.title || github.event.pull_request.title || 'task' }}
+          ISSUE_BODY_RAW: ${{ github.event.issue.body || github.event.pull_request.body || '' }}
+        run: |
+          if [ "$EVENT_NAME" = "issues" ]; then
+            RAW_CMD="/intent"
+            TARGET_NUM="$COMMENT_ISSUE_NUM"
+            IS_PR="false"
+          elif [ "$EVENT_NAME" = "pull_request_review" ]; then
+            RAW_CMD="/babysit ${REVIEW_BODY}"
+            TARGET_NUM="$PR_NUM"
+            IS_PR="true"
+          elif [ -n "$INPUT_CMD" ]; then
+            RAW_CMD="$INPUT_CMD"
+            TARGET_NUM="$INPUT_ISSUE_NUM"
+            IS_PR="false"
+          else
+            RAW_CMD="$COMMENT_BODY"
+            TARGET_NUM="$COMMENT_ISSUE_NUM"
+            IS_PR="$COMMENT_IS_PR"
+            if echo "$RAW_CMD" | grep -qi '@copilot' && ! echo "$RAW_CMD" | grep -qE '^/'; then
+              if [ "$IS_PR" = "true" ]; then
+                RAW_CMD="/babysit ${RAW_CMD}"
+              else
+                RAW_CMD="/research ${RAW_CMD}"
+              fi
+            fi
+          fi
+          {
+            echo "raw_cmd<<__SDLC_EOF__"
+            printf '%s\n' "$RAW_CMD"
+            echo "__SDLC_EOF__"
+            echo "issue_num=$TARGET_NUM"
+            echo "is_pr=$IS_PR"
+            echo "issue_title<<__SDLC_EOF__"
+            printf '%s\n' "$ISSUE_TITLE_RAW"
+            echo "__SDLC_EOF__"
+            echo "issue_body<<__SDLC_EOF__"
+            printf '%s\n' "$ISSUE_BODY_RAW"
+            echo "__SDLC_EOF__"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Handle /pause-ai or /resume-ai kill switch
         id: killswitch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RAW_CMD: ${{ github.event.comment.body || inputs.command }}
-          ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
+          RAW_CMD: ${{ steps.cmd_ctx.outputs.raw_cmd }}
+          ISSUE_NUM: ${{ steps.cmd_ctx.outputs.issue_num }}
         run: |
           CMD=$(echo "$RAW_CMD" | head -n1 | awk '{print $1}')
           if [ "$CMD" = "/pause-ai" ]; then
@@ -135,11 +193,11 @@ jobs:
         id: branch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
-          IS_PR: ${{ github.event.issue.pull_request != null }}
+          ISSUE_NUM: ${{ steps.cmd_ctx.outputs.issue_num }}
+          IS_PR: ${{ steps.cmd_ctx.outputs.is_pr }}
           WORK_TYPE: ${{ inputs.work_type || 'feature' }}
-          ISSUE_TITLE: ${{ github.event.issue.title || 'task' }}
-          RAW_CMD: ${{ github.event.comment.body || inputs.command }}
+          ISSUE_TITLE: ${{ steps.cmd_ctx.outputs.issue_title }}
+          RAW_CMD: ${{ steps.cmd_ctx.outputs.raw_cmd }}
         run: |
           LABELS=$(gh issue view "$ISSUE_NUM" --repo "${{ github.repository }}" --json labels --jq '[.labels[].name] | join(",")' || echo "")
           if [[ ",$LABELS," == *",ai-paused,"* ]]; then
@@ -219,12 +277,15 @@ jobs:
         if: steps.killswitch.outputs.handled == 'false' && steps.branch.outputs.is_deploy_cmd == 'true'
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
+          COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
           CMD: ${{ steps.branch.outputs.cmd }}
-          ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
-          GATE_ACTOR: ${{ github.event.comment.user.login || github.actor }}
-          GATE_ASSOCIATION: ${{ github.event.comment.author_association || 'OWNER' }}
+          ISSUE_NUM: ${{ steps.cmd_ctx.outputs.issue_num }}
+          GATE_ACTOR: ${{ github.event.comment.user.login || github.event.review.user.login || github.event.issue.user.login || github.actor }}
+          GATE_ASSOCIATION: ${{ github.event.comment.author_association || github.event.review.author_association || github.event.issue.author_association || 'OWNER' }}
         run: |
-          python platform/scripts/gate_enforcer.py \
+          PYTHONPATH="platform/scripts" python platform/scripts/gate_enforcer.py \
             --actor "$GATE_ACTOR" \
             --association "$GATE_ASSOCIATION" \
             --codeowners app/.github/CODEOWNERS \
@@ -259,11 +320,11 @@ jobs:
           COPILOT_MODEL: ${{ vars.COPILOT_MODEL || '' }}
           SDLC_HOOK_LOG: ../sdlc-hooks.jsonl
           GATE_ACTOR: ${{ github.actor }}
-          GATE_ASSOCIATION: ${{ github.event.comment.author_association || 'MAINTAINER' }}
-          COMMAND_BODY: ${{ github.event.comment.body || inputs.command }}
-          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
-          ISSUE_TITLE: ${{ github.event.issue.title || 'task' }}
-          ISSUE_BODY: ${{ github.event.issue.body || '' }}
+          GATE_ASSOCIATION: ${{ github.event.comment.author_association || github.event.review.author_association || github.event.issue.author_association || 'MAINTAINER' }}
+          COMMAND_BODY: ${{ steps.cmd_ctx.outputs.raw_cmd }}
+          ISSUE_NUMBER: ${{ steps.cmd_ctx.outputs.issue_num }}
+          ISSUE_TITLE: ${{ steps.cmd_ctx.outputs.issue_title }}
+          ISSUE_BODY: ${{ steps.cmd_ctx.outputs.issue_body }}
           WORK_TYPE: ${{ inputs.work_type || 'feature' }}
         run: |
           if [ -z "$ISSUE_BODY" ] && [ -n "$ISSUE_NUMBER" ]; then
@@ -282,10 +343,10 @@ jobs:
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
           BRANCH: ${{ steps.branch.outputs.branch }}
           BASE: ${{ steps.branch.outputs.base }}
-          ISSUE_NUM: ${{ github.event.issue.number || inputs.issue_number }}
+          ISSUE_NUM: ${{ steps.cmd_ctx.outputs.issue_num }}
           CAN_COMMIT: ${{ steps.branch.outputs.can_commit }}
           CAN_OPEN_PR: ${{ steps.branch.outputs.can_open_pr }}
-          IS_PR: ${{ github.event.issue.pull_request.url != '' && 'true' || 'false' }}
+          IS_PR: ${{ steps.cmd_ctx.outputs.is_pr }}
         run: |
           cd app
           if [ -f .sdlc-agent-output.md ]; then

@@ -1,0 +1,99 @@
+version: 1
+
+# Extensible scenario routing registry for 24/7 autonomous SDLC triage.
+# Downstream repositories can override or add custom scenarios in `.github/triage-playbooks.yml`.
+routing_targets:
+  app-owners:
+    github_mentions: ["@Adithya-Meda"]
+    slack_channel_env: "SLACK_CHANNEL_APP"
+  infra-team:
+    github_mentions: ["@Adithya-Meda"]
+    slack_channel_env: "SLACK_CHANNEL_INFRA"
+  secops-team:
+    github_mentions: ["@Adithya-Meda"]
+    slack_channel_env: "SLACK_CHANNEL_SECOPS"
+  dba-team:
+    github_mentions: ["@Adithya-Meda"]
+    slack_channel_env: "SLACK_CHANNEL_DBA"
+  sre-oncall:
+    github_mentions: ["@Adithya-Meda"]
+    slack_channel_env: "SLACK_CHANNEL_INCIDENTS"
+  platform-infra:
+    github_mentions: ["@Adithya-Meda"]
+    slack_channel_env: "SLACK_CHANNEL_INFRA"
+
+scenarios:
+  - id: code_or_test_regression
+    description: "Application compile/syntax error, unit test failure, linter failure, CSP/DOM violation, or PR metadata issue fixable in repository code."
+    action: auto_fix_loop
+    max_attempts: 3
+    apply_labels: []
+    notify_target: app-owners
+    runbook_hints:
+      - "Inspect failing test/lint output and apply minimal root-cause fix without weakening assertions."
+
+  - id: cve_or_dependency_vuln
+    description: "SAST, Trivy, container, npm/pip dependency CVE, or Dockerfile/Helm security finding fixable by patching code, base image, or package version."
+    action: auto_fix_loop
+    max_attempts: 3
+    apply_labels: ["security-fix"]
+    notify_target: secops-team
+    runbook_hints:
+      - "Patch vulnerable dependency or Dockerfile/K8s config, preserve non-root & digest pinning, and re-run scanner."
+
+  - id: transient_ci_infra
+    description: "Temporary network timeout, registry HTTP 502/503, npm/apt mirror hiccup, or ephemeral GitHub runner glitch with no code defect."
+    action: rerun_workflow
+    max_attempts: 1
+    apply_labels: []
+    notify_target: platform-infra
+    runbook_hints:
+      - "Re-run failed workflow job once before escalating."
+
+  - id: persistent_infra_or_cloud
+    description: "Cloud/infra failure such as AWS IAM/OIDC AccessDenied, missing cloud secret/role, ECS/EKS cluster unreachable, VPC/DNS failure, quota exceeded, or runner OOM/disk full."
+    action: escalate_only
+    max_attempts: 0
+    apply_labels: ["infra-escalation", "ai-paused"]
+    notify_target: infra-team
+    runbook_hints:
+      - "Verify AWS OIDC trust policy / IAM role permissions and target cluster/service health."
+      - "Check VPC/subnet/security-group egress, ECR/registry access, and runner resource limits."
+      - "Confirm required repository/environment secrets are populated."
+
+  - id: database_or_migration_lock
+    description: "Database connection refused, schema migration lock/conflict, or DB permission error requiring DBA or stateful intervention."
+    action: escalate_only
+    max_attempts: 0
+    apply_labels: ["dba-escalation", "ai-paused"]
+    notify_target: dba-team
+    runbook_hints:
+      - "Check database reachability, active migration locks, and backward-compatible migration sequencing."
+
+  - id: external_vendor_outage
+    description: "Third-party API outage, upstream rate-limit exhaustion, or external partner credential/contract failure outside repository control."
+    action: escalate_only
+    max_attempts: 0
+    apply_labels: ["vendor-outage", "ai-paused"]
+    notify_target: app-owners
+    runbook_hints:
+      - "Check upstream provider status page, API quota limits, and credential expiration."
+
+  - id: secret_leak
+    description: "Hardcoded API key, token, password, or private key detected by Gitleaks, GitHub Secret Scanning, or pre-write hook."
+    action: escalate_only
+    max_attempts: 0
+    apply_labels: ["secret-escalation", "ai-paused"]
+    notify_target: secops-team
+    runbook_hints:
+      - "Revoke and rotate the exposed credential immediately; purge from git history if required."
+
+  - id: post_deploy_regression
+    description: "Staging/production health check failure, 5xx rate spike, CrashLoopBackOff, OOMKilled, or failed rollout after deployment."
+    action: rollback_and_escalate
+    max_attempts: 1
+    apply_labels: ["incident", "rollback"]
+    notify_target: sre-oncall
+    runbook_hints:
+      - "Execute rehearsed rollback to previous healthy revision/task definition."
+      - "Correlate failing deploy diff, record lessons/*.md, and add a permanent regression eval."
